@@ -19,6 +19,7 @@ pub use error::{Error, Result};
 use std::io::IsTerminal;
 
 use cli::{Cli, Command, IssueCommand, PrCommand, RepoCommand, RunCommand, WorkflowCommand};
+use gh::pr::ReviewKind;
 use gh::run::{RunQuery, RunView};
 use gh::{Gh, SystemRunner};
 
@@ -96,6 +97,27 @@ pub fn run(cli: Cli) -> Result<()> {
                 PrCommand::Checkout { number } => commands::pr::checkout(&gh, number),
                 PrCommand::View { number, web } => commands::pr::view(&gh, number, web),
                 PrCommand::Merge(args) => commands::pr::merge(&gh, &args),
+                PrCommand::Review {
+                    number,
+                    approve,
+                    request_changes,
+                    comment,
+                    body,
+                    run,
+                } => {
+                    let kind = match (approve, request_changes, comment) {
+                        (true, _, _) => Some(ReviewKind::Approve),
+                        (_, true, _) => Some(ReviewKind::RequestChanges),
+                        (_, _, true) => Some(ReviewKind::Comment),
+                        _ => None,
+                    };
+                    commands::pr::review(&gh, number, kind, body, run)
+                }
+                PrCommand::Comment { number, body, run } => {
+                    commands::pr::comment(&gh, number, body, run)
+                }
+                PrCommand::Diff { number, name_only } => commands::pr::diff(&gh, number, name_only),
+                PrCommand::Checks { number, watch } => commands::pr::checks(&gh, number, watch),
             }
         }
     }

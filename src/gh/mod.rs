@@ -109,6 +109,14 @@ impl<R: Runner> Gh<R> {
         self.json(&pr::list(filter, limit))
     }
 
+    /// Fetches one pull request, including its checks.
+    ///
+    /// # Errors
+    /// Fails if `gh` fails or returns unexpected JSON.
+    pub fn pull_request(&self, number: u64) -> Result<PullRequest, GhError> {
+        self.json(&pr::details(number))
+    }
+
     /// Lists workflow runs matching `query`.
     ///
     /// # Errors

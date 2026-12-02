@@ -5,9 +5,10 @@ use std::fmt;
 use serde::Deserialize;
 
 use super::GhCommand;
+use super::run::RunState;
 
 /// Fields requested from `gh pr list --json`; must match [`PullRequest`].
-const PR_JSON_FIELDS: &str = "number,title,author,headRefName,baseRefName,isDraft,state,url,body,reviewDecision,updatedAt,labels";
+const PR_JSON_FIELDS: &str = "number,title,author,headRefName,baseRefName,isDraft,state,url,body,reviewDecision,updatedAt,labels,statusCheckRollup";
 
 /// A pull request as reported by `gh pr list --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -40,6 +41,9 @@ pub struct PullRequest {
     /// Labels applied to the PR.
     #[serde(default)]
     pub labels: Vec<Label>,
+    /// CI checks and commit statuses on the PR's latest commit.
+    #[serde(default)]
+    pub status_check_rollup: Vec<CheckItem>,
 }
 
 /// A GitHub user, as embedded in `gh` JSON output.
@@ -64,6 +68,189 @@ impl PullRequest {
             "CHANGES_REQUESTED" => "changes requested",
             "REVIEW_REQUIRED" => "review required",
             _ => "",
+        }
+    }
+}
+
+impl PullRequest {
+    /// The PR's CI checks, failing ones first.
+    pub fn checks(&self) -> Vec<Check> {
+        let mut checks: Vec<Check> = self
+            .status_check_rollup
+            .iter()
+            .filter_map(CheckItem::to_check)
+            .collect();
+        checks.sort_by_key(|c| check_rank(c.state));
+        checks
+    }
+
+    /// Counts of passed, failed and pending checks.
+    pub fn check_summary(&self) -> CheckSummary {
+        let mut summary = CheckSummary::default();
+        for check in self
+            .status_check_rollup
+            .iter()
+            .filter_map(CheckItem::to_check)
+        {
+            match check.state {
+                RunState::Success => summary.passed += 1,
+                RunState::Failure => summary.failed += 1,
+                RunState::Queued | RunState::InProgress | RunState::ActionRequired => {
+                    summary.pending += 1;
+                }
+                RunState::Cancelled | RunState::Skipped => summary.skipped += 1,
+            }
+        }
+        summary
+    }
+}
+
+/// Sort order for checks: what needs attention first.
+fn check_rank(state: RunState) -> u8 {
+    match state {
+        RunState::Failure => 0,
+        RunState::ActionRequired => 1,
+        RunState::InProgress | RunState::Queued => 2,
+        RunState::Success => 3,
+        RunState::Cancelled | RunState::Skipped => 4,
+    }
+}
+
+/// An entry of `statusCheckRollup`: a GitHub Actions (or app) check run,
+/// or a legacy commit status.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "__typename")]
+pub enum CheckItem {
+    /// A check run, e.g. a GitHub Actions job.
+    #[serde(rename_all = "camelCase")]
+    CheckRun {
+        /// The check's name.
+        name: String,
+        /// `QUEUED`, `IN_PROGRESS` or `COMPLETED`.
+        #[serde(default)]
+        status: String,
+        /// `SUCCESS`, `FAILURE`, … once completed.
+        #[serde(default)]
+        conclusion: String,
+        /// The workflow it belongs to, if any.
+        #[serde(default)]
+        workflow_name: String,
+        /// Where to see its details.
+        #[serde(default)]
+        details_url: String,
+    },
+    /// A commit status set by an external service.
+    #[serde(rename_all = "camelCase")]
+    StatusContext {
+        /// The status's name.
+        context: String,
+        /// `SUCCESS`, `FAILURE`, `ERROR`, `PENDING` or `EXPECTED`.
+        #[serde(default)]
+        state: String,
+        /// Where to see its details.
+        #[serde(default)]
+        target_url: String,
+    },
+    /// Anything newer GitHub may add.
+    #[serde(other)]
+    Other,
+}
+
+impl CheckItem {
+    fn to_check(&self) -> Option<Check> {
+        match self {
+            Self::CheckRun {
+                name,
+                status,
+                conclusion,
+                workflow_name,
+                details_url,
+            } => Some(Check {
+                name: name.clone(),
+                workflow: workflow_name.clone(),
+                state: RunState::new(&status.to_lowercase(), &conclusion.to_lowercase()),
+                url: details_url.clone(),
+            }),
+            Self::StatusContext {
+                context,
+                state,
+                target_url,
+            } => {
+                let state = match state.to_lowercase().as_str() {
+                    "success" => RunState::Success,
+                    "failure" | "error" => RunState::Failure,
+                    _ => RunState::Queued,
+                };
+                Some(Check {
+                    name: context.clone(),
+                    workflow: String::new(),
+                    state,
+                    url: target_url.clone(),
+                })
+            }
+            Self::Other => None,
+        }
+    }
+}
+
+/// One CI check on a pull request, normalized from either kind of entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Check {
+    /// The check's name.
+    pub name: String,
+    /// Its workflow, or empty for commit statuses.
+    pub workflow: String,
+    /// Its state.
+    pub state: RunState,
+    /// Where to see its details.
+    pub url: String,
+}
+
+/// How a PR's checks add up.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CheckSummary {
+    /// Checks that passed.
+    pub passed: usize,
+    /// Checks that failed.
+    pub failed: usize,
+    /// Checks still queued or running.
+    pub pending: usize,
+    /// Checks skipped or cancelled.
+    pub skipped: usize,
+}
+
+impl CheckSummary {
+    /// The overall state, or `None` if there are no checks.
+    pub fn state(self) -> Option<RunState> {
+        if self.failed > 0 {
+            Some(RunState::Failure)
+        } else if self.pending > 0 {
+            Some(RunState::InProgress)
+        } else if self.passed > 0 {
+            Some(RunState::Success)
+        } else if self.skipped > 0 {
+            Some(RunState::Skipped)
+        } else {
+            None
+        }
+    }
+
+    fn counted(self) -> usize {
+        self.passed + self.failed + self.pending
+    }
+}
+
+/// `✓ 7`, `✗ 2/9`, `● 3/9` or nothing, as shown in the PR list.
+impl fmt::Display for CheckSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(state) = self.state() else {
+            return Ok(());
+        };
+        let total = self.counted();
+        match state {
+            RunState::Failure => write!(f, "{} {}/{total}", state.symbol(), self.failed),
+            RunState::InProgress => write!(f, "{} {}/{total}", state.symbol(), self.pending),
+            _ => write!(f, "{} {}", state.symbol(), self.passed),
         }
     }
 }
@@ -208,6 +395,85 @@ pub fn view(number: u64, web: bool) -> GhCommand {
         .switch("--web", web)
 }
 
+/// `gh pr view <number>` as JSON, with the same fields as [`list`].
+pub fn details(number: u64) -> GhCommand {
+    GhCommand::new(["pr", "view"])
+        .arg(number.to_string())
+        .flag("--json", PR_JSON_FIELDS)
+}
+
+/// The kind of review to leave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewKind {
+    /// Approve the changes.
+    Approve,
+    /// Ask for changes before merging.
+    RequestChanges,
+    /// Comment without approving or blocking.
+    Comment,
+}
+
+impl ReviewKind {
+    /// Every kind, in the order offered to the user.
+    pub const ALL: [Self; 3] = [Self::Approve, Self::RequestChanges, Self::Comment];
+
+    /// Whether GitHub requires a message for this kind of review.
+    pub fn needs_body(self) -> bool {
+        !matches!(self, Self::Approve)
+    }
+
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Approve => "--approve",
+            Self::RequestChanges => "--request-changes",
+            Self::Comment => "--comment",
+        }
+    }
+}
+
+impl fmt::Display for ReviewKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Approve => "✓ Approve",
+            Self::RequestChanges => "✗ Request changes",
+            Self::Comment => "💬 Comment only",
+        })
+    }
+}
+
+/// `gh pr review <number>` of the given kind, with an optional message.
+pub fn review(number: u64, kind: ReviewKind, body: &str) -> GhCommand {
+    let cmd = GhCommand::new(["pr", "review"])
+        .arg(number.to_string())
+        .arg(kind.flag());
+    if body.is_empty() {
+        cmd
+    } else {
+        cmd.flag("--body", body)
+    }
+}
+
+/// `gh pr comment <number> --body <body>`.
+pub fn comment(number: u64, body: &str) -> GhCommand {
+    GhCommand::new(["pr", "comment"])
+        .arg(number.to_string())
+        .flag("--body", body)
+}
+
+/// `gh pr diff <number>`, optionally only the names of changed files.
+pub fn diff(number: u64, name_only: bool) -> GhCommand {
+    GhCommand::new(["pr", "diff"])
+        .arg(number.to_string())
+        .switch("--name-only", name_only)
+}
+
+/// `gh pr checks <number> --watch`: live check status until all finish.
+pub fn watch_checks(number: u64) -> GhCommand {
+    GhCommand::new(["pr", "checks"])
+        .arg(number.to_string())
+        .arg("--watch")
+}
+
 /// `gh pr merge <number>` with an explicit method, so `gh` never prompts.
 pub fn merge(number: u64, method: MergeMethod, delete_branch: bool) -> GhCommand {
     GhCommand::new(["pr", "merge"])
@@ -286,6 +552,54 @@ mod tests {
         let json = include_str!("../../tests/fixtures/pr_list.json");
         let prs: Vec<PullRequest> = serde_json::from_str(json).unwrap();
         assert_eq!(prs.len(), 2);
+    }
+
+    #[test]
+    fn check_summary_should_count_failures_first() {
+        let pr = &prs()[0];
+        assert_eq!(pr.check_summary().to_string(), "✗ 1/3");
+    }
+
+    #[test]
+    fn checks_should_list_failures_first() {
+        let names: Vec<String> = prs()[0].checks().into_iter().map(|c| c.name).collect();
+        assert_eq!(names, ["test", "ci/circleci", "lint", "docs"]);
+    }
+
+    #[test]
+    fn status_context_should_map_pending_state() {
+        let pr = &prs()[0];
+        let check = pr
+            .checks()
+            .into_iter()
+            .find(|c| c.name == "ci/circleci")
+            .unwrap();
+        assert_eq!(check.state, RunState::Queued);
+    }
+
+    #[test]
+    fn pr_without_checks_should_have_empty_summary() {
+        assert_eq!(prs()[1].check_summary().to_string(), "");
+    }
+
+    #[test]
+    fn review_request_changes_should_include_body() {
+        assert_eq!(
+            review(7, ReviewKind::RequestChanges, "Fix tests").to_string(),
+            "gh pr review 7 --request-changes --body 'Fix tests'"
+        );
+    }
+
+    #[test]
+    fn approve_without_body_should_omit_body_flag() {
+        assert_eq!(
+            review(7, ReviewKind::Approve, "").to_string(),
+            "gh pr review 7 --approve"
+        );
+    }
+
+    fn prs() -> Vec<PullRequest> {
+        serde_json::from_str(include_str!("../../tests/fixtures/pr_list.json")).unwrap()
     }
 
     #[test]

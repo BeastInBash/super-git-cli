@@ -46,6 +46,7 @@ impl SystemRunner {
     fn command(&self, cmd: &GhCommand) -> Command {
         let mut command = Command::new("gh");
         command.args(cmd.args());
+        command.envs(cmd.envs().iter().map(|(k, v)| (k, v)));
         if let Some(repo) = &self.repo {
             command.env("GH_REPO", repo);
         }

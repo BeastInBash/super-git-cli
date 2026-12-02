@@ -47,6 +47,29 @@ fn ask_long_text(message: &str, required: bool) -> Result<String> {
     Ok(prompt.prompt()?.trim().to_owned())
 }
 
+/// Pages `cmd`'s output with `less` when the user has no pager configured
+/// (`gh` would otherwise print a long diff straight to the terminal).
+/// A pager set in `GH_PAGER`, `PAGER` or `gh config` is left alone.
+pub fn with_pager<R: Runner>(gh: &Gh<R>, cmd: GhCommand) -> GhCommand {
+    let configured = ["GH_PAGER", "PAGER"]
+        .iter()
+        .any(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()))
+        || gh
+            .capture(&GhCommand::new(["config", "get", "pager"]))
+            .is_ok_and(|pager| !pager.trim().is_empty());
+    if configured || !on_path("less") {
+        cmd
+    } else {
+        // -F: quit if it fits on one screen, -R: keep colors, -X: keep it on screen after quitting.
+        cmd.env("GH_PAGER", "less -FRX")
+    }
+}
+
+fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+}
+
 /// Offers the repository's branches, default branch first.
 fn pick_branch<R: Runner>(gh: &Gh<R>, message: &str) -> Result<String> {
     let default = gh.repo()?.default_branch;

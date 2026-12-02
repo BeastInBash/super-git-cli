@@ -10,6 +10,7 @@ use std::fmt;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GhCommand {
     args: Vec<String>,
+    env: Vec<(String, String)>,
 }
 
 impl GhCommand {
@@ -21,7 +22,16 @@ impl GhCommand {
     {
         Self {
             args: args.into_iter().map(Into::into).collect(),
+            env: Vec::new(),
         }
+    }
+
+    /// Sets an environment variable for this invocation only. It is not
+    /// part of the previewed command.
+    #[must_use]
+    pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.push((key.into(), value.into()));
+        self
     }
 
     /// Appends a single argument.
@@ -55,6 +65,11 @@ impl GhCommand {
     /// The arguments passed to `gh`.
     pub fn args(&self) -> &[String] {
         &self.args
+    }
+
+    /// Extra environment variables for this invocation.
+    pub fn envs(&self) -> &[(String, String)] {
+        &self.env
     }
 }
 

@@ -34,6 +34,10 @@ const PR_KEYS: &[(&str, &str)] = &[
     ("c", "Check out branch"),
     ("v", "View in terminal"),
     ("o", "Open in browser"),
+    ("d", "Diff (changed lines)"),
+    ("R", "Review: approve / request changes / comment"),
+    ("C", "Comment"),
+    ("w", "Watch checks until they finish"),
     ("m", "Merge…"),
 ];
 
@@ -108,7 +112,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_status(frame, status, app);
     let hint = match app.section {
         Section::PullRequests => {
-            " h/l section · j/k move · Enter details · c checkout · o browser · m merge · Tab list · a account · ? help · q quit"
+            " h/l section · j/k move · Enter details · c checkout · d diff · R review · C comment · w checks · m merge · ? help · q quit"
         }
         Section::Issues => {
             " h/l section · j/k move · Enter details · v view · c comment · x close · n new · o browser · Tab list · ? help · q quit"
@@ -213,6 +217,7 @@ fn draw_pr_list(frame: &mut Frame, area: Rect, app: &mut App) {
             Cell::from(pr.title.as_str()),
             Cell::from(pr.author.login.as_str()).dark_gray(),
             Cell::from(pr.head_ref_name.as_str()).magenta(),
+            checks_cell(pr),
             pr_status_cell(pr),
         ])
     });
@@ -223,15 +228,77 @@ fn draw_pr_list(frame: &mut Frame, area: Rect, app: &mut App) {
             Constraint::Fill(3),
             Constraint::Length(16),
             Constraint::Fill(1),
+            Constraint::Length(7),
             Constraint::Length(18),
         ],
     )
     .header(
-        Row::new(["#", "Title", "Author", "Branch", "Status"])
+        Row::new(["#", "Title", "Author", "Branch", "Checks", "Review"])
             .bold()
             .underlined(),
     );
     frame.render_stateful_widget(styled_table(table, block), area, &mut app.prs.table);
+}
+
+fn checks_cell(pr: &PullRequest) -> Cell<'static> {
+    let summary = pr.check_summary();
+    let cell = Cell::from(summary.to_string());
+    match summary.state() {
+        Some(state) => cell.fg(state_color(state)),
+        None => cell,
+    }
+}
+
+/// The most checks listed one by one in the details pane.
+const MAX_LISTED_CHECKS: usize = 8;
+
+/// A summary line plus every check that needs attention (failed or still running).
+fn check_lines(pr: &PullRequest) -> Vec<Line<'static>> {
+    let summary = pr.check_summary();
+    let Some(state) = summary.state() else {
+        return vec![Line::from("Checks: none").dark_gray()];
+    };
+    let mut counts = vec![format!("{} passed", summary.passed)];
+    if summary.failed > 0 {
+        counts.push(format!("{} failed", summary.failed));
+    }
+    if summary.pending > 0 {
+        counts.push(format!("{} running", summary.pending));
+    }
+    if summary.skipped > 0 {
+        counts.push(format!("{} skipped", summary.skipped));
+    }
+    let mut lines = vec![Line::from(vec![
+        Span::raw("Checks: "),
+        Span::raw(format!("{} {}", state.symbol(), counts.join(", "))).fg(state_color(state)),
+    ])];
+    let attention: Vec<_> = pr
+        .checks()
+        .into_iter()
+        .filter(|c| {
+            !matches!(
+                c.state,
+                RunState::Success | RunState::Skipped | RunState::Cancelled
+            )
+        })
+        .collect();
+    for check in attention.iter().take(MAX_LISTED_CHECKS) {
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            state_span(check.state),
+            Span::raw(format!("  {}", check.name)),
+        ]));
+    }
+    if attention.len() > MAX_LISTED_CHECKS {
+        lines.push(
+            Line::from(format!(
+                "  …and {} more",
+                attention.len() - MAX_LISTED_CHECKS
+            ))
+            .dark_gray(),
+        );
+    }
+    lines
 }
 
 fn pr_status_cell(pr: &PullRequest) -> Cell<'static> {
@@ -264,6 +331,7 @@ fn draw_pr_detail(frame: &mut Frame, area: Rect, pr: Option<&PullRequest>) {
             Span::raw(pr.base_ref_name.as_str()).magenta(),
         ]),
     ];
+    lines.extend(check_lines(pr));
     if !pr.labels.is_empty() {
         let labels: Vec<&str> = pr.labels.iter().map(|l| l.name.as_str()).collect();
         lines.push(Line::from(format!("Labels: {}", labels.join(", "))).yellow());

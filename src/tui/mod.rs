@@ -144,6 +144,32 @@ where
                 self.report(result, format!("Merge of #{number} finished"));
                 self.load_pull_requests();
             }
+            PrAction::Diff => {
+                let diff = commands::with_pager(&self.gh, pr::diff(number, false));
+                let result = self.run_in_terminal(terminal, &diff)?;
+                self.report_errors(result);
+            }
+            PrAction::WatchChecks => {
+                let result = self.run_in_terminal(terminal, &pr::watch_checks(number))?;
+                self.report(result, format!("All checks on #{number} passed"));
+                self.load_pull_requests();
+            }
+            PrAction::Review => {
+                let result = suspended(terminal, &format!("Review #{number}"), Pause::Yes, || {
+                    commands::pr::review(&self.gh, Some(number), None, None, RunOptions::default())
+                })?;
+                self.report(result, format!("Reviewed #{number}"));
+                self.load_pull_requests();
+            }
+            PrAction::Comment => {
+                let result = suspended(
+                    terminal,
+                    &format!("Comment on #{number}"),
+                    Pause::Yes,
+                    || commands::pr::comment(&self.gh, Some(number), None, RunOptions::default()),
+                )?;
+                self.report(result, format!("Commented on #{number}"));
+            }
         }
         Ok(())
     }

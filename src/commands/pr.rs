@@ -2,10 +2,10 @@
 
 use inquire::{Confirm, Select, Text};
 
-use super::{ask_long_text, confirm_and_run, pick_branch, truncate};
+use super::{ask_long_text, confirm_and_run, pick_branch, truncate, with_pager};
 use crate::cli::{MergeArgs, NewArgs, RunOptions};
 use crate::error::{Error, Result};
-use crate::gh::pr::{self, MergeMethod, NewPullRequest, PrFilter, PullRequest};
+use crate::gh::pr::{self, MergeMethod, NewPullRequest, PrFilter, PullRequest, ReviewKind};
 use crate::gh::{Gh, Runner};
 
 /// How many PRs to offer in the interactive picker.
@@ -24,11 +24,12 @@ pub fn list<R: Runner>(gh: &Gh<R>, filter: PrFilter, limit: u32) -> Result<()> {
     for pr in &prs {
         let draft = if pr.is_draft { "draft" } else { "" };
         println!(
-            "#{:<6} {:<60} {:<16} {:<5} {}",
+            "#{:<6} {:<60} {:<16} {:<5} {:<9} {}",
             pr.number,
             truncate(&pr.title, 60),
             truncate(&pr.author.login, 16),
             draft,
+            pr.check_summary().to_string(),
             pr.review_status(),
         );
     }
@@ -134,6 +135,85 @@ pub fn merge_number<R: Runner>(gh: &Gh<R>, number: u64) -> Result<()> {
         run: RunOptions::default(),
     };
     merge(gh, &args)
+}
+
+/// Leaves a review, asking for its kind and message when not given.
+///
+/// # Errors
+/// Fails if a prompt is cancelled or `gh` fails.
+pub fn review<R: Runner>(
+    gh: &Gh<R>,
+    number: Option<u64>,
+    kind: Option<ReviewKind>,
+    body: Option<String>,
+    opts: RunOptions,
+) -> Result<()> {
+    let number = resolve_number(gh, number, "Review which pull request?")?;
+    let kind = match kind {
+        Some(kind) => kind,
+        None => Select::new("Your review:", ReviewKind::ALL.to_vec()).prompt()?,
+    };
+    let body = match body {
+        Some(body) => body,
+        None if kind.needs_body() => ask_long_text("What should change?", true)?,
+        None => ask_long_text("Message:", false)?,
+    };
+    confirm_and_run(gh, &pr::review(number, kind, &body), opts)
+}
+
+/// Adds a comment to a pull request.
+///
+/// # Errors
+/// Fails if a prompt is cancelled or `gh` fails.
+pub fn comment<R: Runner>(
+    gh: &Gh<R>,
+    number: Option<u64>,
+    body: Option<String>,
+    opts: RunOptions,
+) -> Result<()> {
+    let number = resolve_number(gh, number, "Comment on which pull request?")?;
+    let body = match body {
+        Some(body) => body,
+        None => ask_long_text("Comment:", true)?,
+    };
+    confirm_and_run(gh, &pr::comment(number, &body), opts)
+}
+
+/// Shows a pull request's diff (through `gh`'s pager).
+///
+/// # Errors
+/// Fails if a prompt is cancelled or `gh` fails.
+pub fn diff<R: Runner>(gh: &Gh<R>, number: Option<u64>, name_only: bool) -> Result<()> {
+    let number = resolve_number(gh, number, "Show the changes of which pull request?")?;
+    Ok(gh.run(&with_pager(gh, pr::diff(number, name_only)))?)
+}
+
+/// Prints a pull request's checks, or watches them until they finish.
+///
+/// # Errors
+/// Fails if a prompt is cancelled or `gh` fails.
+pub fn checks<R: Runner>(gh: &Gh<R>, number: Option<u64>, watch: bool) -> Result<()> {
+    let number = resolve_number(gh, number, "Show checks of which pull request?")?;
+    if watch {
+        return Ok(gh.run(&pr::watch_checks(number))?);
+    }
+    let pr = gh.pull_request(number)?;
+    let checks = pr.checks();
+    if checks.is_empty() {
+        println!("#{number} has no checks.");
+        return Ok(());
+    }
+    println!("#{number} {}  {}", pr.title, pr.check_summary());
+    for check in &checks {
+        println!(
+            "  {} {:<10} {:<48} {}",
+            check.state.symbol(),
+            check.state.label(),
+            truncate(&check.name, 48),
+            check.workflow,
+        );
+    }
+    Ok(())
 }
 
 fn resolve_number<R: Runner>(gh: &Gh<R>, number: Option<u64>, message: &str) -> Result<u64> {

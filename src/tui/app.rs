@@ -59,6 +59,14 @@ pub enum PrAction {
     Open,
     /// Start the interactive merge flow.
     Merge,
+    /// Show the diff in the terminal.
+    Diff,
+    /// Leave a review.
+    Review,
+    /// Add a comment.
+    Comment,
+    /// Watch its checks until they finish.
+    WatchChecks,
 }
 
 /// What to do with a workflow run.
@@ -478,6 +486,10 @@ impl App {
             'v' => PrAction::View,
             'o' => PrAction::Open,
             'm' => PrAction::Merge,
+            'd' => PrAction::Diff,
+            'R' => PrAction::Review,
+            'C' => PrAction::Comment,
+            'w' => PrAction::WatchChecks,
             _ => return Action::None,
         };
         self.selected_pr()
@@ -834,6 +846,24 @@ mod tests {
     fn switching_back_to_loaded_section_should_not_refresh() {
         let mut app = repos_app();
         assert_eq!(press(&mut app, KeyCode::Char('h')), Action::None);
+    }
+
+    #[test]
+    fn shift_r_should_review_the_selected_pr() {
+        let mut app = loaded_app();
+        assert_eq!(
+            press(&mut app, KeyCode::Char('R')),
+            Action::Pr(PrAction::Review, 42)
+        );
+    }
+
+    #[test]
+    fn d_should_show_the_diff() {
+        let mut app = loaded_app();
+        assert_eq!(
+            press(&mut app, KeyCode::Char('d')),
+            Action::Pr(PrAction::Diff, 42)
+        );
     }
 
     #[test]

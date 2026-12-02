@@ -112,6 +112,53 @@ pub enum PrCommand {
         #[arg(short, long)]
         web: bool,
     },
+    /// Approve, request changes, or comment as a review.
+    Review {
+        /// PR number; pick from a list if omitted.
+        number: Option<u64>,
+        /// Approve the changes.
+        #[arg(long, conflicts_with_all = ["request_changes", "comment"])]
+        approve: bool,
+        /// Request changes before merging.
+        #[arg(long, conflicts_with = "comment")]
+        request_changes: bool,
+        /// Leave a review comment without approving or blocking.
+        #[arg(long)]
+        comment: bool,
+        /// The review message; asked for if omitted (press e for your editor).
+        #[arg(short, long)]
+        body: Option<String>,
+        /// Confirmation and dry-run options.
+        #[command(flatten)]
+        run: RunOptions,
+    },
+    /// Comment on a pull request.
+    Comment {
+        /// PR number; pick from a list if omitted.
+        number: Option<u64>,
+        /// The comment; asked for if omitted (press e for your editor).
+        #[arg(short, long)]
+        body: Option<String>,
+        /// Confirmation and dry-run options.
+        #[command(flatten)]
+        run: RunOptions,
+    },
+    /// Show a pull request's changes.
+    Diff {
+        /// PR number; pick from a list if omitted.
+        number: Option<u64>,
+        /// Only list the names of changed files.
+        #[arg(long)]
+        name_only: bool,
+    },
+    /// Show a pull request's CI checks.
+    Checks {
+        /// PR number; pick from a list if omitted.
+        number: Option<u64>,
+        /// Keep watching until every check finishes.
+        #[arg(short, long)]
+        watch: bool,
+    },
     /// Merge a pull request.
     Merge(MergeArgs),
 }

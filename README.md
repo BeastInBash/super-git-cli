@@ -43,6 +43,10 @@ super-git pr new             # open a PR; prompts for base, title, reviewers…
 super-git pr checkout        # fuzzy-pick a PR and check it out (alias: co)
 super-git pr view [N] --web  # show a PR in the terminal or browser
 super-git pr merge           # pick a PR, a merge method and branch cleanup
+super-git pr checks [N]      # CI checks, failing first (--watch to follow until done)
+super-git pr diff [N]        # the changes, in a pager (--name-only for just the files)
+super-git pr review [N]      # approve, request changes, or comment (--approve, --request-changes, --comment)
+super-git pr comment [N]     # press e to write it in $EDITOR
 ```
 
 Issues:
@@ -139,9 +143,12 @@ While runs are queued or in progress, the Actions list refreshes itself every 10
 | --- | --- | --- | --- | --- |
 | `c` | Check out the branch | Comment | | Clone into the current folder |
 | `m` | Merge (asks for method) | | | |
+| `d` | Diff, in a pager | | | |
+| `R` | Review: approve / request changes / comment | | | |
+| `C` | Comment | | | |
 | `v` | View in the terminal | View with comments | View jobs and steps | Show the README |
 | `L` | | | Logs (only the failed steps, if it failed) | |
-| `w` | | | Watch live | |
+| `w` | Watch checks until they finish | | Watch live | |
 | `e` | | | Rerun (asks: failed jobs only, or all) | |
 | `x` | | Close (or reopen if closed) | Cancel (while running) | |
 | `n` | | New issue | | |
