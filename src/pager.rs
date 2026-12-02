@@ -1,19 +1,14 @@
 //! Showing a file's text in `bat` (with syntax highlighting) or `less`,
 //! optionally scrolled to a line.
 
-use std::io;
-use std::process::Command;
+use std::io::{self, Write};
+use std::process::{Command, Stdio};
 
 use crate::commands::on_path;
 
 /// Lines `bat` prints above the file with `--style=header,grid,numbers`
 /// (rule, file name, rule), so a jump to file line N lands on N.
 const BAT_HEADER_LINES: usize = 3;
-
-/// Whether a pager is available; without one, [`show`] prints the text.
-pub fn available() -> bool {
-    bat().is_some() || on_path("less")
-}
 
 /// Shows `bytes` as the file `name` (its extension picks the highlighting),
 /// titled `label`, scrolled to and highlighting `line` (1-based) if given.
@@ -61,6 +56,37 @@ pub fn show(name: &str, label: &str, bytes: &[u8], line: Option<usize>) -> io::R
     };
     let _ = std::fs::remove_dir_all(&dir);
     result
+}
+
+/// `bytes` with syntax highlighting (ANSI colors) and line numbers from
+/// `bat`, guessing the language from `name`. `None` without `bat`, or if it
+/// fails.
+pub fn highlight(name: &str, bytes: &[u8]) -> Option<String> {
+    let mut child = Command::new(bat()?)
+        .args([
+            "--color=always",
+            "--style=numbers",
+            "--paging=never",
+            "--wrap=never",
+            "--file-name",
+            name,
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take()?;
+    let input = bytes.to_vec();
+    // Write from another thread so a large file can't fill both pipes.
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let output = child.wait_with_output().ok()?;
+    let _ = writer.join();
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// `bat`, or `batcat` as Debian and Ubuntu name it.

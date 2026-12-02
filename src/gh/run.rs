@@ -61,10 +61,24 @@ impl fmt::Display for WorkflowRun {
     }
 }
 
+/// A run together with its jobs, from `gh run view --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RunDetails {
+    /// The run itself.
+    #[serde(flatten)]
+    pub run: WorkflowRun,
+    /// Its jobs, with their steps.
+    #[serde(default)]
+    pub jobs: Vec<Job>,
+}
+
 /// A job within a run.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Job {
+    /// The job's id, used to fetch its log.
+    #[serde(default)]
+    pub database_id: u64,
     /// The job's name.
     pub name: String,
     /// `queued`, `in_progress`, `completed`, …
@@ -92,6 +106,7 @@ impl Job {
 
 /// A step within a job.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Step {
     /// The step's name.
     pub name: String,
@@ -100,6 +115,12 @@ pub struct Step {
     /// `success`, `failure`, `skipped`, … once completed.
     #[serde(default)]
     pub conclusion: String,
+    /// When the step started (RFC 3339), if it has.
+    #[serde(default)]
+    pub started_at: String,
+    /// When the step finished (RFC 3339), if it has.
+    #[serde(default)]
+    pub completed_at: String,
 }
 
 impl Step {
@@ -279,6 +300,24 @@ pub fn jobs(id: u64) -> GhCommand {
         .flag("--json", "jobs")
 }
 
+/// `gh run view <id> --json …`: the run and its jobs.
+pub fn details(id: u64) -> GhCommand {
+    GhCommand::new(["run", "view"])
+        .arg(id.to_string())
+        .flag("--json", format!("{RUN_JSON_FIELDS},jobs"))
+}
+
+/// The log of one job, which works as soon as that job has finished, even
+/// while the rest of the run is still going. Newer `gh` versions refuse to
+/// print the log's color codes unless `allow_escapes` is set.
+pub fn job_log(job_id: u64, allow_escapes: bool) -> GhCommand {
+    GhCommand::new(["api"])
+        .switch("--allow-escape-sequences", allow_escapes)
+        .arg(format!(
+            "repos/{{owner}}/{{repo}}/actions/jobs/{job_id}/logs"
+        ))
+}
+
 /// `gh run view <id>` in the chosen form.
 pub fn view(id: u64, view: RunView) -> GhCommand {
     let cmd = GhCommand::new(["run", "view"]).arg(id.to_string());
@@ -411,6 +450,25 @@ mod tests {
         assert_eq!(
             dispatch(9, "main").to_string(),
             "gh workflow run 9 --ref main"
+        );
+    }
+
+    #[test]
+    fn details_should_parse_run_and_jobs() {
+        let json = include_str!("../../tests/fixtures/run_jobs.json").replacen(
+            '{',
+            r#"{"databaseId":1002,"number":7,"displayTitle":"Fix","workflowName":"CI","headBranch":"main","event":"push","status":"completed","conclusion":"failure","createdAt":"2026-12-02T09:00:00Z","attempt":1,"url":"u","#,
+            1,
+        );
+        let details: RunDetails = serde_json::from_str(&json).unwrap();
+        assert_eq!((details.run.number, details.jobs[1].database_id), (7, 2));
+    }
+
+    #[test]
+    fn job_log_should_use_the_jobs_api() {
+        assert_eq!(
+            job_log(5, true).to_string(),
+            "gh api --allow-escape-sequences 'repos/{owner}/{repo}/actions/jobs/5/logs'"
         );
     }
 

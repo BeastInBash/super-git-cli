@@ -1,38 +1,55 @@
-//! The interactive dashboard: pull requests and GitHub Actions runs.
+//! The interactive dashboard: the local repository (lazygit-style) and
+//! everything on GitHub: pull requests, issues, Actions, releases, repos.
 //!
-//! `gh` calls that only fetch data run on background threads and report back
-//! over a channel, so the UI never freezes. Actions that need the terminal
-//! (checkout, merge prompts, the pager) suspend the dashboard while they run.
+//! `git` and `gh` run on background threads and report back over a
+//! channel, so the UI never freezes, and nothing ever takes over the
+//! terminal: text opens in the built-in viewer, questions in dialogs.
 
+mod ansi;
 mod app;
 mod browser;
+mod checks_pane;
+mod dialog;
+mod input;
+mod local_view;
+mod logs;
+mod run_pane;
+mod search;
 mod ui;
+mod viewer;
 
-use std::io::{self, BufRead, Write};
+use std::fmt::Write as _;
+use std::io::Write;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
-use ratatui::crossterm::execute;
-use ratatui::crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
 
-use crate::cli::RunOptions;
-use crate::commands;
-use crate::error::{Error, Result};
+use ratatui::style::Stylize;
+use ratatui::text::{Line, Span};
+
+use crate::error::Result;
 use crate::gh::auth::Account;
 use crate::gh::contents;
-use crate::gh::issue;
-use crate::gh::release;
+use crate::gh::issue::{self, CloseReason, NewIssue};
+use crate::gh::pr::{MergeMethod, ReviewKind};
+use crate::gh::release::{self, Download, NewRelease, Notes};
 use crate::gh::repo::{self, RepoFilter};
-use crate::gh::run::{self, RunQuery, RunView};
-use crate::gh::{Gh, GhCommand, Runner, pr};
+use crate::gh::run::{self, RunQuery, RunState, RunView};
+use crate::gh::search::{self as gh_search, CodeHit, IssueHit, Scope};
+use crate::gh::{Gh, GhCommand, GhError, Runner, pr};
+use crate::local::Git;
 use app::{
-    Action, App, IssueAction, Message, PrAction, ReleaseAction, RepoAction, RunAction, Section,
-    StatusKind,
+    Action, App, IssueAction, Message, PrAction, Purpose, ReleaseAction, RepoAction, RunAction,
+    Section, StatusKind,
 };
 use browser::{Browser, BrowserAction};
+use checks_pane::ChecksPane;
+use dialog::{Answer, Choice, Dialog};
+use local_view::{GitJob, PreviewKey, Recover};
+use search::{HitAction, Kind, Query, Results};
 
 /// How many PRs or runs the dashboard loads per list.
 const LIST_LIMIT: u32 = 100;
@@ -42,6 +59,18 @@ const TICK: Duration = Duration::from_millis(100);
 
 /// How often to reload runs while some are still queued or running.
 const LIVE_REFRESH: Duration = Duration::from_secs(10);
+
+/// How often the run pane reloads a run that is still going.
+const RUN_PANE_REFRESH: Duration = Duration::from_secs(3);
+
+/// How many search results to fetch (more makes GitHub noticeably slower).
+const SEARCH_LIMIT: u32 = 30;
+
+/// How often the Local section rereads the repository.
+const LOCAL_REFRESH: Duration = Duration::from_secs(4);
+
+/// How often the checks pane reloads checks that are still running.
+const CHECKS_REFRESH: Duration = Duration::from_secs(5);
 
 /// Runs the dashboard until the user quits.
 ///
@@ -53,7 +82,14 @@ where
 {
     let mut dashboard = Dashboard::new(gh.clone());
     dashboard.app.account = Some(account.login);
+    let here = std::env::current_dir()?;
+    dashboard.app.local.git = Git::open(&here);
+    if dashboard.app.local.git.is_none() {
+        // Nothing local to show: start on your GitHub repositories.
+        dashboard.app.section = Section::Repos;
+    }
     dashboard.load_repo();
+    dashboard.load_local();
     dashboard.refresh();
     start(dashboard)
 }
@@ -98,6 +134,9 @@ struct Dashboard<R> {
     tx: Sender<Message>,
     rx: Receiver<Message>,
     last_runs_load: Instant,
+    last_pane_load: Instant,
+    last_local_load: Instant,
+    last_checks_load: Instant,
 }
 
 impl<R> Dashboard<R>
@@ -112,6 +151,9 @@ where
             tx,
             rx,
             last_runs_load: Instant::now(),
+            last_pane_load: Instant::now(),
+            last_local_load: Instant::now(),
+            last_checks_load: Instant::now(),
         }
     }
 
@@ -120,9 +162,20 @@ where
             terminal.draw(|frame| ui::draw(frame, &mut self.app))?;
             while let Ok(message) = self.rx.try_recv() {
                 match message {
-                    Message::File { path, save, result } => {
-                        self.file_arrived(&path, save, result, terminal)?;
+                    Message::File { path, result } => self.save_file(&path, result)?,
+                    Message::Finished { result, reload } => {
+                        if let Some(section) = reload {
+                            self.reload(section);
+                        }
+                        self.app.apply(Message::Finished {
+                            result,
+                            reload: None,
+                        });
                     }
+                    Message::GitDone { job, result } => self.git_done(&job, result),
+                    Message::Accounts(result) => self.accounts_arrived(result),
+                    Message::Branches(result) => self.branches_arrived(result),
+                    Message::Switched(result) => self.switched(result),
                     message => self.app.apply(message),
                 }
             }
@@ -131,7 +184,7 @@ where
                 && key.kind == KeyEventKind::Press
             {
                 let action = self.app.handle_key(key);
-                self.perform(action, terminal)?;
+                self.perform(action);
             }
             if let Some(run_id) = self.app.jobs_to_load() {
                 self.load_jobs(run_id);
@@ -140,273 +193,472 @@ where
                 self.load_release_details(tag);
             }
             self.refresh_live_runs();
+            self.refresh_run_pane();
+            self.refresh_checks();
+            self.refresh_local();
+            if let Some(query) = self.app.search.due(Instant::now()) {
+                self.run_search(query);
+            }
         }
         Ok(())
     }
 
-    fn perform(&mut self, action: Action, terminal: &mut DefaultTerminal) -> Result<()> {
+    fn perform(&mut self, action: Action) {
         match action {
             Action::None => {}
+            Action::Notice(text) => self.app.set_status(StatusKind::Info, text),
             Action::Refresh => self.refresh(),
-            Action::SwitchAccount => self.switch_account(terminal)?,
-            Action::Browser(action) => self.browser_action(action, terminal)?,
-            Action::Search => {
-                let request = commands::search::Request {
-                    limit: LIST_LIMIT.min(50),
-                    ..commands::search::Request::default()
-                };
-                let result = suspended(terminal, "Search GitHub", Pause::No, || {
-                    commands::search::run(&self.gh, request)
-                })?;
-                match result {
-                    Ok(commands::search::Outcome::Browse { repo, path }) => {
-                        self.app.open_browser(repo, false);
-                        if let Some(browser) = self.app.browser.as_mut() {
-                            browser.path = path;
-                        }
-                        self.load_entries();
-                    }
-                    Ok(commands::search::Outcome::Done) => {}
-                    Err(err) => self.report_errors(Err(err)),
-                }
+            Action::SwitchAccount => {
+                self.app.set_status(StatusKind::Info, "Listing accounts…");
+                let gh = self.gh.clone();
+                self.spawn_load(move || Message::Accounts(gh.accounts()));
             }
-            Action::Sync => {
-                let title = format!("Sync {}", current_dir_label());
-                let result = suspended(terminal, &title, Pause::Yes, || {
-                    commands::sync::run(&self.gh, None, RunOptions::default(), true)
-                })?;
-                self.report(result, "In sync with GitHub".to_owned());
-                self.load_pull_requests();
+            Action::Browser(action) => self.browser_action(action),
+            Action::Hit(hit) => self.hit_action(*hit),
+            Action::Answer(answer) => {
+                let (purpose, answer) = *answer;
+                self.answer(purpose, answer);
             }
-            Action::Pr(action, number) => self.pr_action(action, number, terminal)?,
-            Action::Issue(action, number) => self.issue_action(action, number, terminal)?,
-            Action::Release(action, tag) => self.release_action(action, &tag, terminal)?,
-            Action::NewRelease => {
-                let result = suspended(terminal, "New release", Pause::Yes, || {
-                    commands::release::new_interactive(&self.gh)
-                })?;
-                self.report(result, "Release created".to_owned());
-                self.load_releases();
+            Action::Git(job) => self.run_git(job),
+            Action::ShowPreview => self.show_preview(),
+            Action::Copy(text) => {
+                copy_to_clipboard(&text);
+                self.app
+                    .set_status(StatusKind::Success, format!("Copied {text}"));
             }
+            Action::OpenUrl(url) => self.open_url(&url),
+            Action::RefreshChecks => self.load_checks(),
+            Action::Sync => self.sync(),
+            Action::Pr(action, number) => self.pr_action(action, number),
+            Action::Issue(action, number) => self.issue_action(action, number),
+            Action::Release(action, tag) => self.release_action(action, &tag),
+            Action::NewRelease => self.new_release(),
             Action::NewIssue => {
-                let result = suspended(terminal, "New issue", Pause::Yes, || {
-                    commands::issue::new_interactive(&self.gh)
-                })?;
-                self.report(result, "Issue created".to_owned());
-                self.load_issues();
+                self.app.dialog = Some(Dialog::input(
+                    "New issue",
+                    "",
+                    "The title; next comes the description",
+                    Purpose::NewIssue,
+                ));
             }
-            Action::Run(action, id) => self.run_action(action, id, terminal)?,
-            Action::Repo(action, name) => self.repo_action(action, &name, terminal)?,
+            Action::Run(action, id) => self.run_action(action, id),
+            Action::Repo(action, name) => self.repo_action(action, &name),
         }
-        Ok(())
     }
 
-    fn pr_action(
-        &mut self,
-        action: PrAction,
-        number: u64,
-        terminal: &mut DefaultTerminal,
-    ) -> Result<()> {
+    fn pr_action(&mut self, action: PrAction, number: u64) {
         match action {
             PrAction::Open => self.open_in_browser(&pr::view(number, true)),
             PrAction::Checkout => {
-                let result = self.run_in_terminal(terminal, &pr::checkout(number))?;
-                self.report(result, format!("Checked out #{number}"));
+                self.background(
+                    pr::checkout(number),
+                    format!("Checked out #{number}"),
+                    Some(Section::Local),
+                );
             }
             PrAction::View => {
-                let result = self.run_in_terminal(terminal, &pr::view(number, false))?;
-                self.report_errors(result);
+                let cmd = pr::view(number, false).arg("--comments");
+                self.show_gh_output(format!("Pull request #{number}"), cmd);
             }
             PrAction::Merge => {
-                let title = format!("Merging #{number}");
-                let result = suspended(terminal, &title, Pause::Yes, || {
-                    commands::pr::merge_number(&self.gh, number)
-                })?;
-                self.report(result, format!("Merge of #{number} finished"));
-                self.load_pull_requests();
+                let choices = MergeMethod::ALL
+                    .iter()
+                    .map(|m| Choice::new(m.to_string(), ""))
+                    .collect();
+                self.app.dialog = Some(Dialog::pick(
+                    format!("Merge #{number}"),
+                    choices,
+                    0,
+                    Purpose::PrMerge(number),
+                ));
             }
             PrAction::Diff => {
-                let diff = commands::with_pager(&self.gh, pr::diff(number, false));
-                let result = self.run_in_terminal(terminal, &diff)?;
-                self.report_errors(result);
+                self.show_gh_output(format!("Diff of #{number}"), pr::diff(number, false));
             }
             PrAction::WatchChecks => {
-                let result = self.run_in_terminal(terminal, &pr::watch_checks(number))?;
-                self.report(result, format!("All checks on #{number} passed"));
-                self.load_pull_requests();
+                self.app.checks = Some(ChecksPane::new(number));
+                self.load_checks();
             }
             PrAction::Review => {
-                let result = suspended(terminal, &format!("Review #{number}"), Pause::Yes, || {
-                    commands::pr::review(&self.gh, Some(number), None, None, RunOptions::default())
-                })?;
-                self.report(result, format!("Reviewed #{number}"));
-                self.load_pull_requests();
+                let choices = ReviewKind::ALL
+                    .iter()
+                    .map(|k| Choice::new(k.to_string(), ""))
+                    .collect();
+                self.app.dialog = Some(Dialog::pick(
+                    format!("Review #{number}"),
+                    choices,
+                    0,
+                    Purpose::PrReview(number),
+                ));
             }
             PrAction::Comment => {
-                let result = suspended(
-                    terminal,
-                    &format!("Comment on #{number}"),
-                    Pause::Yes,
-                    || commands::pr::comment(&self.gh, Some(number), None, RunOptions::default()),
-                )?;
-                self.report(result, format!("Commented on #{number}"));
+                self.app.dialog = Some(Dialog::text(
+                    format!("Comment on #{number}"),
+                    true,
+                    Purpose::PrComment(number),
+                ));
             }
         }
-        Ok(())
     }
 
-    fn issue_action(
-        &mut self,
-        action: IssueAction,
-        number: u64,
-        terminal: &mut DefaultTerminal,
-    ) -> Result<()> {
-        let no_options = RunOptions::default();
-        let (result, success) = match action {
+    fn issue_action(&mut self, action: IssueAction, number: u64) {
+        self.app.dialog = Some(match action {
             IssueAction::Open => {
                 self.open_in_browser(&issue::view(number, false, true));
-                return Ok(());
+                return;
             }
             IssueAction::View => {
-                let result = self.run_in_terminal(terminal, &issue::view(number, true, false))?;
-                self.report_errors(result);
-                return Ok(());
+                self.show_gh_output(format!("Issue #{number}"), issue::view(number, true, false));
+                return;
             }
-            IssueAction::Comment => {
-                let result = suspended(
-                    terminal,
-                    &format!("Comment on #{number}"),
-                    Pause::Yes,
-                    || commands::issue::comment(&self.gh, Some(number), None, no_options),
-                )?;
-                (result, format!("Commented on #{number}"))
-            }
-            IssueAction::Close => {
-                let result = suspended(terminal, &format!("Close #{number}"), Pause::Yes, || {
-                    commands::issue::close(&self.gh, Some(number), None, None, no_options)
-                })?;
-                (result, format!("Closed #{number}"))
-            }
-            IssueAction::Reopen => {
-                let result = suspended(terminal, &format!("Reopen #{number}"), Pause::Yes, || {
-                    commands::issue::reopen(&self.gh, Some(number), no_options)
-                })?;
-                (result, format!("Reopened #{number}"))
-            }
-        };
-        self.report(result, success);
-        self.load_issues();
-        Ok(())
+            IssueAction::Comment => Dialog::text(
+                format!("Comment on #{number}"),
+                true,
+                Purpose::IssueComment(number),
+            ),
+            IssueAction::Close => Dialog::pick(
+                format!("Close #{number}"),
+                CloseReason::ALL
+                    .iter()
+                    .map(|r| Choice::new(r.to_string(), ""))
+                    .collect(),
+                0,
+                Purpose::IssueClose(number),
+            ),
+            IssueAction::Reopen => Dialog::confirm(
+                format!("Reopen #{number}"),
+                format!("Reopen issue #{number}?"),
+                Purpose::IssueReopen(number),
+            ),
+        });
     }
 
-    fn run_action(
-        &mut self,
-        action: RunAction,
-        id: u64,
-        terminal: &mut DefaultTerminal,
-    ) -> Result<()> {
+    fn run_action(&mut self, action: RunAction, id: u64) {
         match action {
             RunAction::View(RunView::Web) => self.open_in_browser(&run::view(id, RunView::Web)),
-            RunAction::View(view) => {
-                let result = self.run_in_terminal(terminal, &run::view(id, view))?;
-                self.report_errors(result);
+            RunAction::View(RunView::Summary) | RunAction::Watch => {
+                self.app.open_run_pane(id);
+                self.load_run_details();
             }
-            RunAction::Watch => {
-                let result = self.run_in_terminal(terminal, &run::watch(id))?;
-                self.report(result, "Run finished successfully".to_owned());
-                self.reload_runs();
+            RunAction::View(view) => {
+                let which = if view == RunView::FailedLogs {
+                    "Failed steps"
+                } else {
+                    "Log"
+                };
+                let title = format!("{which} · {}", self.run_title(id));
+                let request = self.app.open_viewer(title);
+                let gh = self.gh.clone();
+                self.spawn_load(move || Message::Viewer {
+                    request,
+                    result: run_log(&gh, id, view),
+                    mark: None,
+                });
+            }
+            RunAction::JobLog(job_id) => {
+                let job = self
+                    .app
+                    .run_pane
+                    .as_ref()
+                    .and_then(|pane| pane.selected_job())
+                    .map_or_else(|| "Job".to_owned(), |job| job.name.clone());
+                let request = self
+                    .app
+                    .open_viewer(format!("{job} · {}", self.run_title(id)));
+                let gh = self.gh.clone();
+                self.spawn_load(move || Message::Viewer {
+                    request,
+                    result: gh
+                        .job_log(job_id)
+                        .map(|log| logs::format(&log))
+                        .map_err(|err| err.to_string()),
+                    mark: None,
+                });
             }
             RunAction::Rerun(state) => {
-                let result = suspended(terminal, "Rerun workflow run", Pause::Yes, || {
-                    commands::run::rerun_known(&self.gh, id, state)
-                })?;
-                self.report(result, "Rerun requested".to_owned());
-                self.reload_runs();
+                self.app.dialog = Some(if state == RunState::Failure {
+                    Dialog::pick(
+                        "Rerun",
+                        vec![
+                            Choice::new("Only the failed jobs", "faster"),
+                            Choice::new("Every job", ""),
+                        ],
+                        0,
+                        Purpose::Rerun(id),
+                    )
+                } else {
+                    Dialog::confirm(
+                        "Rerun",
+                        "Run every job of this run again?",
+                        Purpose::Rerun(id),
+                    )
+                });
             }
             RunAction::Cancel => {
-                let result = suspended(terminal, "Cancel workflow run", Pause::Yes, || {
-                    commands::run::cancel(&self.gh, Some(id), RunOptions::default())
-                })?;
-                self.report(result, "Cancellation requested".to_owned());
-                self.reload_runs();
+                self.app.dialog = Some(Dialog::danger(
+                    "Cancel run",
+                    format!("Cancel {}?", self.run_title(id)),
+                    Purpose::CancelRun(id),
+                ));
             }
         }
-        Ok(())
     }
 
-    fn release_action(
-        &mut self,
-        action: ReleaseAction,
-        tag: &str,
-        terminal: &mut DefaultTerminal,
-    ) -> Result<()> {
+    fn release_action(&mut self, action: ReleaseAction, tag: &str) {
         match action {
             ReleaseAction::Open => self.open_in_browser(&release::view(tag, true)),
             ReleaseAction::View => {
-                let result = self.run_in_terminal(terminal, &release::view(tag, false))?;
-                self.report_errors(result);
+                self.show_gh_output(format!("Release {tag}"), release::view(tag, false));
             }
             ReleaseAction::Download => {
-                let title = format!("Download from {tag} (into {})", current_dir_label());
-                let result = suspended(terminal, &title, Pause::Yes, || {
-                    commands::release::download(&self.gh, Some(tag.to_owned()), None, None)
-                })?;
-                self.report(result, format!("Downloaded from {tag}"));
+                self.app.dialog = Some(Dialog::pick(
+                    format!("Download from {tag} into {}", current_dir_label()),
+                    vec![
+                        Choice::new("Every attached file", ""),
+                        Choice::new("Source code", ".zip"),
+                        Choice::new("Source code", ".tar.gz"),
+                    ],
+                    0,
+                    Purpose::ReleaseDownload(tag.to_owned()),
+                ));
             }
             ReleaseAction::Delete => {
-                let result = suspended(
-                    terminal,
-                    &format!("Delete release {tag}"),
-                    Pause::Yes,
-                    || {
-                        commands::release::delete(
-                            &self.gh,
-                            Some(tag.to_owned()),
-                            None,
-                            RunOptions::default(),
-                        )
-                    },
-                )?;
-                if result.is_ok() {
-                    self.app.release_details = None;
-                    self.load_releases();
-                }
-                self.report(result, format!("Deleted release {tag}"));
+                self.app.dialog = Some(Dialog::pick(
+                    format!("Delete release {tag}? (Esc keeps it)"),
+                    vec![
+                        Choice::new("Delete the release, keep the tag", ""),
+                        Choice::new("Delete the release and its tag", "can't be undone"),
+                    ],
+                    0,
+                    Purpose::ReleaseDelete(tag.to_owned()),
+                ));
             }
         }
-        Ok(())
     }
 
-    fn repo_action(
-        &mut self,
-        action: RepoAction,
-        name: &str,
-        terminal: &mut DefaultTerminal,
-    ) -> Result<()> {
+    /// Asks for a new release's tag, suggesting the next versions.
+    fn new_release(&mut self) {
+        let next = self
+            .app
+            .releases
+            .items
+            .first()
+            .and_then(|latest| release::next_versions(&latest.tag_name));
+        let (suggestions, details) = match next {
+            Some(next) => (
+                Vec::from(next),
+                [
+                    "patch: fixes",
+                    "minor: new features",
+                    "major: breaking changes",
+                ],
+            ),
+            None => (
+                vec!["v0.1.0".to_owned(), "v1.0.0".to_owned()],
+                ["first release", "first stable release", ""],
+            ),
+        };
+        let mut choices: Vec<Choice> = suggestions
+            .iter()
+            .zip(details)
+            .map(|(tag, detail)| Choice::new(tag.clone(), detail))
+            .collect();
+        choices.push(Choice::new("Type another tag…", ""));
+        self.app.dialog = Some(Dialog::pick(
+            "New release: version",
+            choices,
+            0,
+            Purpose::ReleaseTag(suggestions),
+        ));
+    }
+
+    fn repo_action(&mut self, action: RepoAction, name: &str) {
         match action {
             RepoAction::Open => self.open_in_browser(&repo::view(Some(name), true)),
-            RepoAction::View => {
-                let result = self.run_in_terminal(terminal, &repo::view(Some(name), false))?;
-                self.report_errors(result);
-            }
-            RepoAction::Clone => {
-                let title = format!("Cloning {name} into {}", current_dir_label());
-                let result = suspended(terminal, &title, Pause::Yes, || {
-                    commands::repo::clone_named(&self.gh, name)
-                })?;
-                self.report(result, format!("Cloned {name}"));
-            }
+            RepoAction::View => self.show_readme(name),
+            RepoAction::Clone => self.clone_repo(name),
         }
-        Ok(())
     }
 
-    fn browser_action(
-        &mut self,
-        action: BrowserAction,
-        terminal: &mut DefaultTerminal,
-    ) -> Result<()> {
+    fn hit_action(&mut self, hit: HitAction) {
+        match hit {
+            HitAction::Readme(name) => self.show_readme(&name),
+            HitAction::Browse { repo, path } => {
+                self.app.open_browser(repo, false);
+                if let Some(browser) = self.app.browser.as_mut() {
+                    browser.path = path;
+                }
+                self.load_entries();
+            }
+            HitAction::Clone(name) => self.clone_repo(&name),
+            HitAction::Star(name) => {
+                self.background(gh_search::star(&name), format!("★ Starred {name}"), None);
+            }
+            HitAction::OpenRepo(name) => self.open_in_browser(&repo::view(Some(&name), true)),
+            HitAction::ViewIssue(hit) => {
+                let cmd = if hit.is_pull_request {
+                    pr::view(hit.number, false).arg("--comments")
+                } else {
+                    issue::view(hit.number, true, false)
+                };
+                let title = format!(
+                    "{}#{} {}",
+                    hit.repository.name_with_owner, hit.number, hit.title
+                );
+                self.show_gh_output(title, in_repo(cmd, &hit));
+            }
+            HitAction::OpenIssue(hit) => {
+                let cmd = if hit.is_pull_request {
+                    pr::view(hit.number, true)
+                } else {
+                    issue::view(hit.number, false, true)
+                };
+                self.open_in_browser(&in_repo(cmd, &hit));
+            }
+            HitAction::ViewCode(hit) => {
+                let repo = hit.repository.name_with_owner.clone();
+                let commit = hit.commit().unwrap_or("HEAD").to_owned();
+                self.view_file(repo, hit.path.clone(), commit, Some(hit));
+            }
+            HitAction::OpenCode(hit) => {
+                let cmd = GhCommand::new(["browse", hit.path.as_str()])
+                    .flag("--commit", hit.commit().unwrap_or("HEAD"))
+                    .flag("--repo", &hit.repository.name_with_owner);
+                self.open_in_browser(&cmd);
+            }
+        }
+    }
+
+    fn run_search(&self, query: Query) {
+        let gh = self.gh.clone();
+        self.spawn_load(move || {
+            let scope = Scope {
+                repo: query.repo,
+                ..Scope::default()
+            };
+            let text = query.text.as_str();
+            let results = match query.kind {
+                Kind::Repos => Results::Repos(gh.find_repositories(text, &scope, SEARCH_LIMIT)),
+                Kind::Issues => Results::Issues(gh.find_issues(
+                    text,
+                    gh_search::IssueKind::Both,
+                    None,
+                    &scope,
+                    SEARCH_LIMIT,
+                )),
+                Kind::Code => Results::Code(gh.find_code(text, &scope, SEARCH_LIMIT)),
+            };
+            Message::Search {
+                request: query.request,
+                results,
+            }
+        });
+    }
+
+    /// Shows `cmd`'s output in the viewer, with the colors and Markdown
+    /// rendering `gh` gives a terminal.
+    fn show_gh_output(&mut self, title: String, cmd: GhCommand) {
+        let width = self.app.width.saturating_sub(2).max(40);
+        let cmd = cmd
+            .env("GH_FORCE_TTY", width.to_string())
+            .env("GH_PAGER", "cat");
+        let request = self.app.open_viewer(title);
+        let gh = self.gh.clone();
+        self.spawn_load(move || Message::Viewer {
+            request,
+            result: gh
+                .capture(&cmd)
+                .map(|out| ansi::to_lines(&out))
+                .map_err(|err| err.to_string()),
+            mark: None,
+        });
+    }
+
+    fn show_readme(&mut self, name: &str) {
+        self.show_gh_output(name.to_owned(), repo::view(Some(name), false));
+    }
+
+    /// Shows a file of `repo` at `git_ref` in the viewer, highlighted by
+    /// `bat` when it is installed. For a code search result, its match is
+    /// marked and scrolled to.
+    fn view_file(&mut self, repo: String, path: String, git_ref: String, hit: Option<CodeHit>) {
+        let request = self.app.open_viewer(format!("{repo} / {path}"));
+        let gh = self.gh.clone();
+        self.spawn_load(move || {
+            let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+            let result = match gh.file(&repo, &path, &git_ref) {
+                Err(err) => Err(err.to_string()),
+                Ok(bytes) if contents::is_binary(&bytes) => Err(format!(
+                    "{name} is a binary file; press d in the file browser to download it"
+                )),
+                Ok(bytes) => Ok(bytes),
+            };
+            let (result, mark) = match result {
+                Ok(bytes) => {
+                    let text = String::from_utf8_lossy(&bytes);
+                    let mark = hit.and_then(|hit| hit.line_in(&text)).map(|l| l - 1);
+                    let lines = crate::pager::highlight(&name, &bytes)
+                        .map_or_else(|| numbered(&text), |out| ansi::to_lines(&out));
+                    (Ok(lines), mark)
+                }
+                Err(err) => (Err(err), None),
+            };
+            Message::Viewer {
+                request,
+                result,
+                mark,
+            }
+        });
+    }
+
+    /// Clones `name` into the current folder in the background.
+    fn clone_repo(&mut self, name: &str) {
+        let dir = repo::repo_name(name).to_owned();
+        if std::path::Path::new(&dir).exists() {
+            let text = format!(
+                "./{dir} already exists in {}; not cloned",
+                current_dir_label()
+            );
+            self.app.set_status(StatusKind::Error, text);
+            return;
+        }
+        let success = format!("Cloned {name} into {}/{dir}", current_dir_label());
+        self.background(repo::clone(name, None), success, None);
+    }
+
+    /// Runs `cmd` in the background, then reports `success` or the error
+    /// and reloads `reload`.
+    fn background(&mut self, cmd: GhCommand, success: String, reload: Option<Section>) {
+        self.app.set_status(StatusKind::Info, format!("$ {cmd} …"));
+        let gh = self.gh.clone();
+        self.spawn_load(move || Message::Finished {
+            result: gh
+                .capture(&cmd)
+                .map(|_| success)
+                .map_err(|err| err.to_string()),
+            reload,
+        });
+    }
+
+    /// `CI #12`, for titles, from the run pane or the runs list.
+    fn run_title(&self, id: u64) -> String {
+        let from_pane = self
+            .app
+            .run_pane
+            .as_ref()
+            .and_then(|pane| pane.details.as_ref())
+            .map(|details| &details.run)
+            .filter(|run| run.database_id == id);
+        let from_list = || self.app.runs.items.iter().find(|r| r.database_id == id);
+        from_pane.or_else(from_list).map_or_else(
+            || format!("run {id}"),
+            |run| format!("{} #{}", run.workflow_name, run.number),
+        )
+    }
+
+    fn browser_action(&mut self, action: BrowserAction) {
         let Some(browser) = self.app.browser.as_ref() else {
-            return Ok(());
+            return;
         };
         let repo = browser.repo.clone();
         let branch = browser.branch.clone().unwrap_or_default();
@@ -415,38 +667,26 @@ where
             BrowserAction::View(_) | BrowserAction::Save(_) if branch.is_empty() => {
                 self.app.set_status(StatusKind::Info, "Still loading…");
             }
-            BrowserAction::View(path) => self.load_file(repo, path, branch, false),
-            BrowserAction::Save(path) => self.load_file(repo, path, branch, true),
+            BrowserAction::View(path) => self.view_file(repo, path, branch, None),
+            BrowserAction::Save(path) => self.download_file(repo, path, branch),
             BrowserAction::Open(path) => {
                 self.open_in_browser(&contents::open_in_browser(&repo, &path, &branch));
             }
             BrowserAction::SwitchBranch => {
-                let result =
-                    suspended(terminal, &format!("Branches of {repo}"), Pause::No, || {
-                        pick_branch(&self.gh, &repo, &branch)
-                    })?;
-                match result {
-                    Ok(chosen) => {
-                        if let Some(browser) = self.app.browser.as_mut() {
-                            browser.set_branch(chosen);
-                        }
-                        self.load_entries();
-                    }
-                    Err(err) => self.report_errors(Err(err)),
-                }
+                self.app
+                    .set_status(StatusKind::Info, format!("Listing branches of {repo}…"));
+                let gh = self.gh.clone();
+                self.spawn_load(move || Message::Branches(gh.branches_of(&repo)));
             }
             BrowserAction::None | BrowserAction::Close | BrowserAction::Notice(_) => {}
         }
-        Ok(())
     }
 
-    /// Shows a fetched file in a pager, or saves it into the current folder.
-    fn file_arrived(
+    /// Saves a downloaded file into the current folder.
+    fn save_file(
         &mut self,
         path: &str,
-        save: bool,
-        result: std::result::Result<Vec<u8>, crate::gh::GhError>,
-        terminal: &mut DefaultTerminal,
+        result: std::result::Result<Vec<u8>, GhError>,
     ) -> Result<()> {
         let bytes = match result {
             Ok(bytes) => bytes,
@@ -456,51 +696,63 @@ where
             }
         };
         let name = path.rsplit('/').next().unwrap_or(path);
-        if save {
-            let dir = std::env::current_dir()?;
-            let target = dir.join(name);
-            let (kind, text) = if target.exists() {
-                (
-                    StatusKind::Error,
-                    format!(
-                        "{name} already exists in {}; not overwritten",
-                        dir.display()
-                    ),
-                )
-            } else {
-                match std::fs::write(&target, &bytes) {
-                    Ok(()) => (
-                        StatusKind::Success,
-                        format!("Saved {name} in {}", dir.display()),
-                    ),
-                    Err(err) => (StatusKind::Error, format!("Couldn't save {name}: {err}")),
-                }
-            };
-            self.app.set_status(kind, text);
-            return Ok(());
-        }
-        if contents::is_binary(&bytes) {
-            self.app.set_status(
-                StatusKind::Info,
-                format!("{name} is a binary file; press d to download it"),
-            );
-            return Ok(());
-        }
-        let label = match self.app.browser.as_ref() {
-            Some(browser) => format!("{}/{path}", browser.repo),
-            None => path.to_owned(),
+        let dir = std::env::current_dir()?;
+        let target = dir.join(name);
+        let (kind, text) = if target.exists() {
+            (
+                StatusKind::Error,
+                format!(
+                    "{name} already exists in {}; not overwritten",
+                    dir.display()
+                ),
+            )
+        } else {
+            match std::fs::write(&target, &bytes) {
+                Ok(()) => (
+                    StatusKind::Success,
+                    format!("Saved {name} in {}", dir.display()),
+                ),
+                Err(err) => (StatusKind::Error, format!("Couldn't save {name}: {err}")),
+            }
         };
-        let result = view_text(terminal, name, &label, &bytes)?;
-        // Clear "Opening …" now that the file has been shown.
-        self.app.status = None;
-        self.report_errors(result);
+        self.app.set_status(kind, text);
         Ok(())
     }
 
-    fn switch_account(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
-        let result = suspended(terminal, "Switch GitHub account", Pause::No, || {
-            commands::account::switch(&self.gh, None)
-        })?;
+    fn accounts_arrived(&mut self, result: std::result::Result<Vec<Account>, GhError>) {
+        let accounts = match result {
+            Ok(accounts) => accounts,
+            Err(err) => return self.app.set_status(StatusKind::Error, err.to_string()),
+        };
+        if accounts.len() < 2 {
+            self.app.set_status(
+                StatusKind::Info,
+                "Only one account is logged in; add another with `gh auth login` (or : then `auth login`)",
+            );
+            return;
+        }
+        let current = accounts.iter().position(|a| a.active).unwrap_or(0);
+        let choices = accounts
+            .iter()
+            .map(|a| {
+                let detail = match (a.active, a.is_valid()) {
+                    (_, false) => "token no longer works",
+                    (true, true) => "in use",
+                    (false, true) => "",
+                };
+                Choice::new(format!("{} on {}", a.login, a.host), detail)
+            })
+            .collect();
+        self.app.status = None;
+        self.app.dialog = Some(Dialog::pick(
+            "Switch GitHub account",
+            choices,
+            current,
+            Purpose::SwitchAccount(accounts),
+        ));
+    }
+
+    fn switched(&mut self, result: std::result::Result<Account, String>) {
         match result {
             Ok(account) => {
                 let text = format!("Using {} on {}", account.login, account.host);
@@ -514,21 +766,33 @@ where
                 self.load_releases();
                 self.load_repos();
             }
-            Err(err) => self.report_errors(Err(err)),
+            Err(err) => self.app.set_status(StatusKind::Error, err),
         }
-        Ok(())
     }
 
-    /// Runs a `gh` command with the terminal handed over, then waits for Enter.
-    fn run_in_terminal(
-        &self,
-        terminal: &mut DefaultTerminal,
-        cmd: &GhCommand,
-    ) -> Result<Result<()>> {
-        let result = suspended(terminal, &format!("$ {cmd}"), Pause::Yes, || {
-            self.gh.run(cmd)
-        })?;
-        Ok(result.map_err(Error::from))
+    fn branches_arrived(&mut self, result: std::result::Result<Vec<String>, GhError>) {
+        let branches = match result {
+            Ok(branches) => branches,
+            Err(err) => return self.app.set_status(StatusKind::Error, err.to_string()),
+        };
+        let current = self
+            .app
+            .browser
+            .as_ref()
+            .and_then(|b| b.branch.as_ref())
+            .and_then(|current| branches.iter().position(|b| b == current))
+            .unwrap_or(0);
+        let choices = branches
+            .iter()
+            .map(|b| Choice::new(b.clone(), ""))
+            .collect();
+        self.app.status = None;
+        self.app.dialog = Some(Dialog::pick(
+            "Browse branch",
+            choices,
+            current,
+            Purpose::BrowserBranch(branches),
+        ));
     }
 
     fn open_in_browser(&mut self, cmd: &GhCommand) {
@@ -538,24 +802,553 @@ where
         }
     }
 
-    fn report(&mut self, result: Result<()>, success: String) {
-        match result {
-            Ok(()) => self.app.set_status(StatusKind::Success, success),
-            Err(err) => self.report_errors(Err(err)),
+    /// Acts on a dialog's answer: runs what was asked, or asks the next
+    /// question.
+    fn answer(&mut self, purpose: Purpose, answer: Answer) {
+        if let Some(job) = local_view::job_for(&purpose, &answer) {
+            self.run_git(job);
+            return;
+        }
+        let text = match &answer {
+            Answer::Text(text) => text.clone(),
+            _ => String::new(),
+        };
+        let choice = match answer {
+            Answer::Choice(i) => Some(i),
+            _ => None,
+        };
+        match purpose {
+            Purpose::ReleaseTag(_)
+            | Purpose::ReleaseTagTyped
+            | Purpose::ReleaseNotes(_)
+            | Purpose::ReleaseNotesText(_)
+            | Purpose::ReleaseDownload(_)
+            | Purpose::ReleaseDelete(_)
+            | Purpose::Rerun(_)
+            | Purpose::CancelRun(_)
+            | Purpose::SwitchAccount(_)
+            | Purpose::BrowserBranch(_) => self.answer_more(purpose, text, choice),
+            Purpose::GhCommand => {
+                let cmd = GhCommand::new(split_args(&text));
+                self.show_gh_output(format!("$ {cmd}"), cmd);
+            }
+            Purpose::GitCommand => self.show_git_output(&text),
+            Purpose::SyncCommit | Purpose::Sync => {
+                let Answer::Commit { summary, body } = answer else {
+                    return self.run_git(self.sync_job(None));
+                };
+                self.run_git(self.sync_job(Some((summary, body))));
+            }
+            _ => self.answer_github(purpose, text, choice),
         }
     }
 
-    fn report_errors(&mut self, result: Result<()>) {
+    /// Acts on answers about pull requests and issues.
+    fn answer_github(&mut self, purpose: Purpose, text: String, choice: Option<usize>) {
+        match purpose {
+            Purpose::PrMerge(number) => {
+                let Some(&method) = choice.and_then(|i| MergeMethod::ALL.get(i)) else {
+                    return;
+                };
+                self.app.dialog = Some(Dialog::pick(
+                    format!("Merge #{number}: {method}"),
+                    vec![
+                        Choice::new("Delete the branch", "locally and on GitHub"),
+                        Choice::new("Keep the branch", ""),
+                    ],
+                    0,
+                    Purpose::PrMergeBranch(number, method),
+                ));
+            }
+            Purpose::PrMergeBranch(number, method) => {
+                let delete = choice == Some(0);
+                let reload = Some(Section::PullRequests);
+                self.background(
+                    pr::merge(number, method, delete),
+                    format!("Merged #{number}"),
+                    reload,
+                );
+            }
+            Purpose::PrReview(number) => {
+                let Some(&kind) = choice.and_then(|i| ReviewKind::ALL.get(i)) else {
+                    return;
+                };
+                let title = if kind.needs_body() {
+                    format!("{kind} on #{number}: what should change?")
+                } else {
+                    format!("{kind} #{number}: message (optional)")
+                };
+                self.app.dialog = Some(Dialog::text(
+                    title,
+                    kind.needs_body(),
+                    Purpose::PrReviewBody(number, kind),
+                ));
+            }
+            Purpose::PrReviewBody(number, kind) => {
+                let reload = Some(Section::PullRequests);
+                self.background(
+                    pr::review(number, kind, &text),
+                    format!("Reviewed #{number}"),
+                    reload,
+                );
+            }
+            Purpose::PrComment(number) => {
+                self.background(
+                    pr::comment(number, &text),
+                    format!("Commented on #{number}"),
+                    None,
+                );
+            }
+            Purpose::IssueComment(number) => {
+                let reload = Some(Section::Issues);
+                self.background(
+                    issue::comment(number, &text),
+                    format!("Commented on #{number}"),
+                    reload,
+                );
+            }
+            Purpose::IssueClose(number) => {
+                let Some(&reason) = choice.and_then(|i| CloseReason::ALL.get(i)) else {
+                    return;
+                };
+                let reload = Some(Section::Issues);
+                self.background(
+                    issue::close(number, reason, None),
+                    format!("Closed #{number}"),
+                    reload,
+                );
+            }
+            Purpose::IssueReopen(number) => {
+                let reload = Some(Section::Issues);
+                self.background(issue::reopen(number), format!("Reopened #{number}"), reload);
+            }
+            Purpose::NewIssue => {
+                self.app.dialog = Some(Dialog::text(
+                    format!("“{text}”: description (optional)"),
+                    false,
+                    Purpose::NewIssueBody(text),
+                ));
+            }
+            Purpose::NewIssueBody(title) => {
+                let new = NewIssue {
+                    title: title.clone(),
+                    body: text,
+                    labels: Vec::new(),
+                    assignees: Vec::new(),
+                };
+                let reload = Some(Section::Issues);
+                self.background(issue::create(&new), format!("Opened “{title}”"), reload);
+            }
+            // Local git purposes are handled by `job_for` above.
+            _ => {}
+        }
+    }
+
+    /// Acts on answers about releases, runs and accounts.
+    fn answer_more(&mut self, purpose: Purpose, text: String, choice: Option<usize>) {
+        match purpose {
+            Purpose::ReleaseTag(suggestions) => match choice.and_then(|i| suggestions.get(i)) {
+                Some(tag) => self.ask_release_notes(tag.clone()),
+                None => {
+                    self.app.dialog = Some(Dialog::input(
+                        "New release: tag",
+                        "v",
+                        "e.g. v1.4.0",
+                        Purpose::ReleaseTagTyped,
+                    ));
+                }
+            },
+            Purpose::ReleaseTagTyped => self.ask_release_notes(text),
+            Purpose::ReleaseNotes(tag) => match choice {
+                Some(0) => self.create_release(&tag, Notes::Generate),
+                Some(1) => {
+                    self.app.dialog = Some(Dialog::text(
+                        format!("Release notes for {tag}"),
+                        false,
+                        Purpose::ReleaseNotesText(tag),
+                    ));
+                }
+                _ => self.create_release(&tag, Notes::Text(String::new())),
+            },
+            Purpose::ReleaseNotesText(tag) => self.create_release(&tag, Notes::Text(text)),
+            Purpose::ReleaseDownload(tag) => {
+                let what = match choice {
+                    Some(1) => Download::Source("zip"),
+                    Some(2) => Download::Source("tar.gz"),
+                    _ => Download::Assets(Vec::new()),
+                };
+                let success = format!("Downloaded from {tag} into {}", current_dir_label());
+                self.background(release::download(&tag, &what, "."), success, None);
+            }
+            Purpose::ReleaseDelete(tag) => {
+                self.app.release_details = None;
+                let cmd = release::delete(&tag, choice == Some(1));
+                self.background(
+                    cmd,
+                    format!("Deleted release {tag}"),
+                    Some(Section::Releases),
+                );
+            }
+            Purpose::Rerun(id) => {
+                let failed_only = choice == Some(0);
+                let success = if failed_only {
+                    "Rerunning the failed jobs"
+                } else {
+                    "Rerunning every job"
+                };
+                self.background(
+                    run::rerun(id, failed_only),
+                    success.to_owned(),
+                    Some(Section::Actions),
+                );
+            }
+            Purpose::CancelRun(id) => {
+                let success = "Cancellation requested".to_owned();
+                self.background(run::cancel(id), success, Some(Section::Actions));
+            }
+            Purpose::SwitchAccount(accounts) => {
+                let Some(account) = choice.and_then(|i| accounts.get(i)).cloned() else {
+                    return;
+                };
+                let gh = self.gh.clone();
+                self.spawn_load(move || {
+                    let result = if account.active {
+                        Ok(())
+                    } else {
+                        gh.switch_account(&account)
+                    };
+                    Message::Switched(result.map(|()| account).map_err(|err| err.to_string()))
+                });
+            }
+            Purpose::BrowserBranch(branches) => {
+                if let Some(branch) = choice.and_then(|i| branches.get(i)).cloned()
+                    && let Some(browser) = self.app.browser.as_mut()
+                {
+                    browser.set_branch(branch);
+                    self.load_entries();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn ask_release_notes(&mut self, tag: String) {
+        self.app.dialog = Some(Dialog::pick(
+            format!("Release {tag}: notes"),
+            vec![
+                Choice::new("Generate them", "from merged pull requests and commits"),
+                Choice::new("Write them now", ""),
+                Choice::new("No notes", ""),
+            ],
+            0,
+            Purpose::ReleaseNotes(tag),
+        ));
+    }
+
+    fn create_release(&mut self, tag: &str, notes: Notes) {
+        let new = NewRelease {
+            tag: tag.to_owned(),
+            title: None,
+            notes,
+            target: None,
+            draft: false,
+            prerelease: false,
+            files: Vec::new(),
+        };
+        self.background(
+            release::create(&new),
+            format!("Published {tag}"),
+            Some(Section::Releases),
+        );
+    }
+
+    /// `s`: commit everything (asking for a message), pull, and push.
+    fn sync(&mut self) {
+        let Some(snapshot) = self.app.local.snapshot.as_ref() else {
+            self.app.set_status(
+                StatusKind::Info,
+                "Sync needs a git repository in this folder",
+            );
+            return;
+        };
+        let files = &snapshot.status.files;
+        self.app.dialog = Some(if files.is_empty() {
+            let branch = snapshot.status.branch.clone().unwrap_or_default();
+            Dialog::confirm("Sync", format!("Pull and push {branch}?"), Purpose::Sync)
+        } else {
+            let changes: Vec<crate::git::Change> = files
+                .iter()
+                .map(|f| crate::git::Change {
+                    code: format!("{}{}", f.staged, f.unstaged),
+                    path: f.path.clone(),
+                })
+                .collect();
+            let message = crate::git::suggested_message(&changes);
+            Dialog::commit(
+                format!("Sync: commit {} changed files, pull, push", files.len()),
+                &message,
+                Purpose::SyncCommit,
+            )
+        });
+    }
+
+    fn sync_job(&self, commit: Option<(String, String)>) -> GitJob {
+        let mut steps: Vec<Vec<String>> = Vec::new();
+        let own = |args: &[&str]| args.iter().map(|&a| a.to_owned()).collect::<Vec<_>>();
+        if let Some((summary, body)) = commit {
+            steps.push(own(&["add", "--all"]));
+            let mut args = own(&["commit", "-m", &summary]);
+            if !body.is_empty() {
+                args.extend(own(&["-m", &body]));
+            }
+            steps.push(args);
+        }
+        let has_upstream = self
+            .app
+            .local
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.status.upstream.is_some());
+        if has_upstream {
+            steps.push(own(&["pull", "--rebase", "--autostash"]));
+        }
+        steps.extend(self.app.local.push(false).steps);
+        GitJob {
+            steps,
+            success: "In sync with GitHub".to_owned(),
+            recover: Recover::Nothing,
+        }
+    }
+
+    /// Runs `job` in the background, then reports and rereads the repository.
+    fn run_git(&mut self, job: GitJob) {
+        let Some(git) = self.app.local.git.clone().or_else(|| {
+            // `git init` runs where super-git was started.
+            std::env::current_dir().ok().map(|root| Git { root })
+        }) else {
+            return;
+        };
+        self.app
+            .set_status(StatusKind::Info, format!("$ {} …", job.summary()));
+        self.spawn_load(move || {
+            let mut result = Ok(job.success.clone());
+            for step in &job.steps {
+                let outcome = match step.first().map(String::as_str) {
+                    Some("!ignore") => append_to_gitignore(&git, &step[1..]),
+                    _ => git.run(step).map(drop),
+                };
+                if let Err(err) = outcome {
+                    result = Err(err);
+                    break;
+                }
+            }
+            Message::GitDone { job, result }
+        });
+    }
+
+    fn git_done(&mut self, job: &GitJob, result: std::result::Result<String, String>) {
+        if self.app.local.git.is_none() {
+            // A `git init` may just have made this a repository.
+            self.app.local.git = std::env::current_dir().ok().and_then(|d| Git::open(&d));
+        }
+        self.load_local();
         match result {
-            Ok(()) => {}
-            Err(Error::Cancelled) => self.app.set_status(StatusKind::Info, "Cancelled"),
-            Err(err) => self.app.set_status(StatusKind::Error, err.to_string()),
+            Ok(text) => {
+                self.app.set_status(StatusKind::Success, text);
+                if job
+                    .steps
+                    .iter()
+                    .any(|s| s.first().is_some_and(|c| c == "push"))
+                {
+                    self.load_pull_requests();
+                }
+            }
+            Err(err) => {
+                let rejected = ["[rejected]", "fetch first", "non-fast-forward"]
+                    .iter()
+                    .any(|m| err.contains(m));
+                let diverged = ["divergent", "reconcile"].iter().any(|m| err.contains(m));
+                match job.recover {
+                    Recover::ForcePush if rejected => {
+                        self.app.dialog = Some(Dialog::danger(
+                            "Push rejected",
+                            "GitHub has commits you don't have.\nForce-push anyway (with lease), replacing them?\nPull first (p) to keep them.",
+                            Purpose::ForcePush,
+                        ));
+                    }
+                    Recover::PullHow if diverged => {
+                        self.app.dialog = Some(Dialog::pick(
+                            "Your branch and its upstream have diverged",
+                            vec![
+                                Choice::new("Merge", "add a merge commit"),
+                                Choice::new("Rebase", "replay your commits on top"),
+                            ],
+                            0,
+                            Purpose::PullHow,
+                        ));
+                    }
+                    _ => self.app.set_status(StatusKind::Error, err),
+                }
+            }
+        }
+    }
+
+    fn load_local(&mut self) {
+        let Some(git) = self.app.local.git.clone() else {
+            return;
+        };
+        self.app.local.loading = true;
+        self.last_local_load = Instant::now();
+        self.spawn_load(move || Message::Local(git.snapshot()));
+    }
+
+    /// Rereads the repository now and then while the Local section shows,
+    /// and loads the preview for the selection.
+    fn refresh_local(&mut self) {
+        let visible = self.app.section == Section::Local
+            && self.app.viewer.is_none()
+            && self.app.run_pane.is_none()
+            && self.app.checks.is_none()
+            && self.app.browser.is_none()
+            && !self.app.search.open;
+        if !visible {
+            return;
+        }
+        if self.app.dialog.is_none()
+            && !self.app.local.loading
+            && self.last_local_load.elapsed() >= LOCAL_REFRESH
+        {
+            self.load_local();
+        }
+        let Some(key) = self.app.local.wanted_preview() else {
+            return;
+        };
+        if self.app.local.preview.key.as_ref() == Some(&key) {
+            return;
+        }
+        if !matches!(&self.app.local.preview.key, Some(k) if same_kind(k, &key)) {
+            self.app.local.preview.scroll = 0;
+        }
+        self.app.local.preview.key = Some(key.clone());
+        let Some(git) = self.app.local.git.clone() else {
+            return;
+        };
+        self.spawn_load(move || {
+            let result = preview(&git, &key);
+            Message::LocalPreview { key, result }
+        });
+    }
+
+    /// Opens the Local preview in the viewer.
+    fn show_preview(&mut self) {
+        let title = self.app.local.preview_title();
+        let lines = match &self.app.local.preview.lines {
+            Some(Ok(lines)) => lines.clone(),
+            _ => return,
+        };
+        let request = self.app.open_viewer(title);
+        if let Some(viewer) = self.app.viewer.as_mut() {
+            viewer.finish(request, Ok(lines), None);
+        }
+    }
+
+    /// Runs `git <text>` in the repository and shows its output.
+    fn show_git_output(&mut self, text: &str) {
+        let root = self
+            .app
+            .local
+            .git
+            .as_ref()
+            .map(|g| g.root.clone())
+            .or_else(|| std::env::current_dir().ok());
+        let Some(root) = root else {
+            return;
+        };
+        let git = Git { root };
+        let mut args = vec!["-c".to_owned(), "color.ui=always".to_owned()];
+        args.extend(split_args(text));
+        let request = self.app.open_viewer(format!("$ git {text}"));
+        self.spawn_load(move || Message::Viewer {
+            request,
+            result: git.run(&args).map(|out| ansi::to_lines(&out)),
+            mark: None,
+        });
+        self.load_local();
+    }
+
+    fn load_checks(&mut self) {
+        let Some(pane) = self.app.checks.as_mut() else {
+            return;
+        };
+        pane.loading = true;
+        self.last_checks_load = Instant::now();
+        let number = pane.number;
+        let gh = self.gh.clone();
+        self.spawn_load(move || Message::Checks {
+            number,
+            result: Box::new(gh.pull_request(number)),
+        });
+    }
+
+    /// Keeps the checks pane live, and reports when the checks finish.
+    fn refresh_checks(&mut self) {
+        let Some(pane) = self.app.checks.as_mut() else {
+            return;
+        };
+        if let Some(state) = pane.just_finished.take() {
+            let kind = if state == RunState::Success {
+                StatusKind::Success
+            } else {
+                StatusKind::Error
+            };
+            let text = format!(
+                "{} Checks on #{} finished: {}",
+                state.symbol(),
+                pane.number,
+                state.label()
+            );
+            self.app.set_status(kind, text);
+            self.load_pull_requests();
+            return;
+        }
+        if pane.is_live() && !pane.loading && self.last_checks_load.elapsed() >= CHECKS_REFRESH {
+            self.load_checks();
+        }
+    }
+
+    fn open_url(&mut self, url: &str) {
+        let program = if cfg!(target_os = "macos") {
+            "open"
+        } else if cfg!(windows) {
+            "explorer"
+        } else {
+            "xdg-open"
+        };
+        let started = std::process::Command::new(program)
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        match started {
+            Ok(_) => self
+                .app
+                .set_status(StatusKind::Info, format!("Opened {url}")),
+            Err(err) => self
+                .app
+                .set_status(StatusKind::Error, format!("Couldn't open {url}: {err}")),
         }
     }
 
     /// Reloads the visible section.
     fn refresh(&mut self) {
-        match self.app.section {
+        self.reload(self.app.section);
+    }
+
+    /// Reloads `section`'s list.
+    fn reload(&mut self, section: Section) {
+        match section {
+            Section::Local => self.load_local(),
             Section::PullRequests => self.load_pull_requests(),
             Section::Issues => self.load_issues(),
             Section::Actions => self.reload_runs(),
@@ -585,6 +1378,42 @@ where
         {
             self.reload_runs();
         }
+    }
+
+    /// Keeps the run pane live while its run is going, and reports when it
+    /// finishes.
+    fn refresh_run_pane(&mut self) {
+        let Some(pane) = self.app.run_pane.as_mut() else {
+            return;
+        };
+        if let Some(state) = pane.just_finished.take() {
+            let kind = match state {
+                run::RunState::Success => StatusKind::Success,
+                run::RunState::Failure => StatusKind::Error,
+                _ => StatusKind::Info,
+            };
+            let text = format!("{} Run finished: {}", state.symbol(), state.label());
+            self.app.set_status(kind, text);
+            self.reload_runs();
+            return;
+        }
+        if pane.is_live() && !pane.loading && self.last_pane_load.elapsed() >= RUN_PANE_REFRESH {
+            self.load_run_details();
+        }
+    }
+
+    fn load_run_details(&mut self) {
+        let Some(pane) = self.app.run_pane.as_mut() else {
+            return;
+        };
+        pane.loading = true;
+        self.last_pane_load = Instant::now();
+        let run_id = pane.run_id;
+        let gh = self.gh.clone();
+        self.spawn_load(move || Message::RunDetails {
+            run_id,
+            result: Box::new(gh.run_details(run_id)),
+        });
     }
 
     fn load_repo(&self) {
@@ -685,14 +1514,13 @@ where
         });
     }
 
-    fn load_file(&mut self, repo: String, path: String, branch: String, save: bool) {
-        let verb = if save { "Downloading" } else { "Opening" };
+    fn download_file(&mut self, repo: String, path: String, branch: String) {
         self.app
-            .set_status(StatusKind::Info, format!("{verb} {path}…"));
+            .set_status(StatusKind::Info, format!("Downloading {path}…"));
         let gh = self.gh.clone();
         self.spawn_load(move || {
             let result = gh.file(&repo, &path, &branch);
-            Message::File { path, save, result }
+            Message::File { path, result }
         });
     }
 
@@ -714,35 +1542,84 @@ where
     }
 }
 
+/// A run's whole log, or only its failed steps (`view`), formatted.
+///
+/// `gh run view --log` fails outright when any job has no stored log (a job
+/// cancelled before it started); the log is then put together job by job.
+fn run_log<R: Runner>(
+    gh: &Gh<R>,
+    id: u64,
+    view: RunView,
+) -> std::result::Result<Vec<Line<'static>>, String> {
+    let failed_only = view == RunView::FailedLogs;
+    match gh.capture(&run::view(id, view)) {
+        Ok(log) if failed_only && log.trim().is_empty() => {
+            // A run can fail without a failed step: show everything instead.
+            let note = "No step failed (a job may have been cancelled); this is the whole log.";
+            let mut lines = vec![Line::from(note).yellow(), Line::default()];
+            lines.extend(run_log(gh, id, RunView::FullLogs)?);
+            Ok(lines)
+        }
+        Ok(log) => Ok(logs::format(&log)),
+        Err(err) => logs_by_job(gh, id, failed_only).ok_or_else(|| err.to_string()),
+    }
+}
+
+/// The logs of a run's finished jobs (only the failed ones if
+/// `failed_only` and any failed), one after another. `None` if the run
+/// can't be read.
+fn logs_by_job<R: Runner>(gh: &Gh<R>, id: u64, failed_only: bool) -> Option<Vec<Line<'static>>> {
+    let jobs = gh.run_details(id).ok()?.jobs;
+    let failed = |job: &&run::Job| job.state() == run::RunState::Failure;
+    let any_failed = jobs.iter().any(|job| failed(&job));
+    let mut lines = Vec::new();
+    for job in jobs
+        .iter()
+        .filter(|job| !failed_only || !any_failed || failed(job))
+    {
+        if !lines.is_empty() {
+            lines.push(Line::default());
+        }
+        lines.push(Line::from(vec![
+            Span::raw("━━ ").cyan(),
+            Span::raw(job.name.clone()).cyan().bold(),
+            Span::raw(format!("  {}", job.state().label())).dark_gray(),
+        ]));
+        match gh.job_log(job.database_id) {
+            Ok(log) => lines.extend(logs::format(&log)),
+            Err(_) => lines.push(
+                Line::from("No log was kept for this job.")
+                    .dark_gray()
+                    .italic(),
+            ),
+        }
+    }
+    Some(lines)
+}
+
+/// Adds the issue or PR's repository to `cmd`.
+fn in_repo(cmd: GhCommand, hit: &IssueHit) -> GhCommand {
+    cmd.flag("--repo", &hit.repository.name_with_owner)
+}
+
+/// `text` with line numbers, for when `bat` is not installed.
+fn numbered(text: &str) -> Vec<Line<'static>> {
+    let lines: Vec<&str> = text.lines().collect();
+    let width = lines.len().to_string().len();
+    lines
+        .iter()
+        .enumerate()
+        .map(|(i, line)| {
+            let mut styled = ansi::to_line(line);
+            styled
+                .spans
+                .insert(0, Span::raw(format!("{:>width$} │ ", i + 1)).dark_gray());
+            styled
+        })
+        .collect()
+}
+
 /// The folder super-git was started in, for messages.
-/// Lets the user choose one of `repo`'s branches, starting at `current`.
-fn pick_branch<R: Runner>(gh: &Gh<R>, repo: &str, current: &str) -> Result<String> {
-    let branches = gh.branches_of(repo)?;
-    let start = branches.iter().position(|b| b == current).unwrap_or(0);
-    Ok(inquire::Select::new("Browse branch:", branches)
-        .with_starting_cursor(start)
-        .prompt()?)
-}
-
-/// Shows text in a pager (see [`crate::pager`]), pausing afterwards only
-/// when there is no pager and the text was simply printed.
-fn view_text(
-    terminal: &mut DefaultTerminal,
-    name: &str,
-    label: &str,
-    bytes: &[u8],
-) -> Result<Result<()>> {
-    let pause = if crate::pager::available() {
-        Pause::No
-    } else {
-        Pause::Yes
-    };
-    let result = suspended(terminal, label, pause, || {
-        crate::pager::show(name, label, bytes, None)
-    })?;
-    Ok(result.map_err(Error::from))
-}
-
 fn current_dir_label() -> String {
     std::env::current_dir().map_or_else(
         |_| "the current folder".to_owned(),
@@ -750,34 +1627,158 @@ fn current_dir_label() -> String {
     )
 }
 
-/// Whether to wait for Enter before returning to the dashboard.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Pause {
-    /// Wait, so the user can read `gh`'s output.
-    Yes,
-    /// Return at once, e.g. after a prompt whose answer is the result.
-    No,
+/// Whether two previews show the same kind of thing (so scrolling is kept).
+fn same_kind(a: &PreviewKey, b: &PreviewKey) -> bool {
+    std::mem::discriminant(a) == std::mem::discriminant(b) && a == b
 }
 
-/// Hands the terminal to `f` (for `gh` output or prompts), optionally waits
-/// for Enter, then restores the dashboard.
-fn suspended<T>(
-    terminal: &mut DefaultTerminal,
-    title: &str,
-    pause: Pause,
-    f: impl FnOnce() -> T,
-) -> io::Result<T> {
-    ratatui::restore();
-    println!("\n  {title}\n");
-    let output = f();
-    if pause == Pause::Yes {
-        print!("\n  Press Enter to return to super-git…");
-        io::stdout().flush()?;
-        io::stdin().lock().read_line(&mut String::new())?;
+/// Loads the Local preview for `key`.
+fn preview(git: &Git, key: &PreviewKey) -> std::result::Result<Vec<Line<'static>>, String> {
+    const LOG_FORMAT: &str =
+        "--format=%C(yellow)%h%C(reset)%C(auto)%d%C(reset) %s %C(dim)· %an, %ar%C(reset)";
+    let out = match key {
+        PreviewKey::Graph => git.run(&[
+            "log",
+            "--graph",
+            "--all",
+            "--color=always",
+            LOG_FORMAT,
+            "-n",
+            "300",
+        ])?,
+        PreviewKey::File(file) => {
+            let diff = git.file_diff(file);
+            if diff.trim().is_empty() {
+                format!("No text changes to show for {}.", file.path)
+            } else {
+                diff
+            }
+        }
+        PreviewKey::Branch(name) => git.run(&[
+            "log",
+            "--graph",
+            "--color=always",
+            LOG_FORMAT,
+            "-n",
+            "200",
+            name.as_str(),
+            "--",
+        ])?,
+        PreviewKey::Commit(hash) => git.run(&[
+            "show",
+            "--color=always",
+            "--stat",
+            "--patch",
+            "--format=%C(yellow)commit %H%C(reset)%C(auto)%d%C(reset)%nAuthor: %an <%ae>%nDate:   %ad%n%n%w(0,4,4)%B",
+            hash.as_str(),
+        ])?,
+        PreviewKey::Stash(name) => git.run(&["stash", "show", "--color=always", "--patch", name.as_str()])?,
+    };
+    Ok(ansi::to_lines(&out))
+}
+
+/// Adds `paths` to the repository's `.gitignore`.
+fn append_to_gitignore(git: &Git, paths: &[String]) -> std::result::Result<(), String> {
+    let file = git.root.join(".gitignore");
+    let mut text = std::fs::read_to_string(&file).unwrap_or_default();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    for path in paths {
+        let _ = writeln!(text, "/{path}");
+    }
+    std::fs::write(&file, text).map_err(|err| format!("Couldn't write .gitignore: {err}"))
+}
+
+/// Splits a command line into arguments, honoring quotes and backslashes.
+fn split_args(line: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_word = false;
+    let mut quote = None;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                in_word = true;
+            }
+            (Some(q), c) if c == q => quote = None,
+            (Some('"') | None, '\\') => {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                    in_word = true;
+                }
+            }
+            (None, c) if c.is_whitespace() => {
+                if in_word {
+                    args.push(std::mem::take(&mut current));
+                    in_word = false;
+                }
+            }
+            (_, c) => {
+                current.push(c);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        args.push(current);
+    }
+    // `gh pr list` and `pr list` both work.
+    if args.first().is_some_and(|a| a == "gh" || a == "git") {
+        args.remove(0);
+    }
+    args
+}
+
+/// Puts `text` on the clipboard with the OSC 52 escape sequence, which
+/// most terminals (and tmux with `set-clipboard on`) understand.
+fn copy_to_clipboard(text: &str) {
+    let mut stdout = std::io::stdout();
+    let _ = write!(stdout, "\x1b]52;c;{}\x07", base64(text.as_bytes()));
+    let _ = stdout.flush();
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(TABLE[((n >> (18 - 6 * i)) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn split_args_should_honor_quotes() {
+        assert_eq!(
+            split_args(r#"gh issue create --title "Fix it" --body 'a b' x\ y"#),
+            [
+                "issue", "create", "--title", "Fix it", "--body", "a b", "x y"
+            ]
+        );
     }
 
-    enable_raw_mode()?;
-    execute!(io::stdout(), EnterAlternateScreen)?;
-    terminal.clear()?;
-    Ok(output)
+    #[test]
+    fn base64_should_pad() {
+        assert_eq!(base64(b"abcd"), "YWJjZA==");
+        assert_eq!(base64(b"abc"), "YWJj");
+    }
 }

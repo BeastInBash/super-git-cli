@@ -9,6 +9,10 @@ use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, Wrap};
 
 use super::app::{App, JobsView, Overlay, ReleaseDetailsView, Section, StatusKind};
 use super::browser::Browser;
+use super::input::TextInput;
+use super::run_pane::RunPane;
+use super::search::{Focus, Kind, Search};
+use super::viewer::{Content, Viewer};
 use crate::gh::contents::EntryKind;
 use crate::gh::issue::{Issue, IssueFilter};
 use crate::gh::pr::{PrFilter, PullRequest};
@@ -17,7 +21,20 @@ use crate::gh::repo::{RepoFilter, Repository};
 use crate::gh::run::{Job, RunFilter, RunState, WorkflowRun};
 use crate::time;
 
-const ACCENT: Color = Color::Cyan;
+mod panes;
+
+/// The main color: borders, badge, banner, highlights (fixed RGB so
+/// terminal themes don't recolor it).
+const ACCENT: Color = Color::Rgb(122, 162, 247);
+
+/// The selected tab's background.
+const TAB_ACTIVE: Color = ACCENT;
+/// Text on the selected tab.
+const TAB_ACTIVE_TEXT: Color = Color::Rgb(26, 27, 38);
+/// The other tabs.
+const TAB_IDLE: Color = Color::Rgb(154, 165, 206);
+/// The logged-in account.
+const ACCOUNT: Color = Color::Rgb(224, 175, 104);
 
 /// Keys that work everywhere, as `(key, description)`.
 const COMMON_KEYS: &[(&str, &str)] = &[
@@ -29,15 +46,62 @@ const COMMON_KEYS: &[(&str, &str)] = &[
     ("Tab, 1-4", "Switch list"),
     ("r", "Refresh"),
     ("/", "Search GitHub: repos, issues, PRs, code"),
+    (":", "Run any gh command (output opens in the viewer)"),
+    ("!", "Run any git command"),
     ("s", "Sync: commit, pull and push this folder"),
-    ("a", "Switch GitHub account"),
+    (
+        "@ (a)",
+        "Switch GitHub account (a stages all in Local › Files)",
+    ),
     ("?", "Help"),
     ("q / Esc", "Quit"),
 ];
 
+const LOCAL_KEYS: &[(&str, &str)] = &[
+    ("1-5, Tab / [ ]", "Status, Files, Branches, Commits, Stash"),
+    ("Enter / v", "Show the preview full-screen"),
+    ("J / K", "Scroll the preview"),
+    (
+        "f / p / P",
+        "Fetch / pull / push (offers force or rebase if needed)",
+    ),
+    ("O", "Continue, abort or skip a merge or rebase"),
+    (
+        "Files: Space / a",
+        "Stage or unstage (resolve conflicts) / all",
+    ),
+    ("Files: c / A", "Commit / amend the last commit"),
+    ("Files: d / D", "Discard the file / everything"),
+    ("Files: S / i", "Stash everything / add to .gitignore"),
+    ("Branches: Space", "Check out"),
+    ("Branches: n / R", "New / rename"),
+    ("Branches: d / D", "Delete / force delete"),
+    (
+        "Branches: m / b",
+        "Merge into current / rebase current onto it",
+    ),
+    ("Branches: u", "Push and set upstream"),
+    ("Commits: Space / n", "Check out / new branch here"),
+    (
+        "Commits: t / X",
+        "Revert / reset to here (soft, mixed, hard)",
+    ),
+    ("Commits: T / y", "Tag / copy the hash"),
+    ("Stash: Space / o / d", "Apply / pop / drop"),
+    ("I", "git init (outside a repository)"),
+];
+
+const CHECKS_KEYS: &[(&str, &str)] = &[
+    ("j / k", "Select a check"),
+    ("Enter / l", "Open the Actions run"),
+    ("o", "Open in browser"),
+    ("r", "Refresh now (it refreshes itself while running)"),
+    ("q / Esc", "Back"),
+];
+
 const PR_KEYS: &[(&str, &str)] = &[
     ("c", "Check out branch"),
-    ("v", "View in terminal"),
+    ("v", "View with comments"),
     ("o", "Open in browser"),
     ("d", "Diff (changed lines)"),
     ("R", "Review: approve / request changes / comment"),
@@ -48,7 +112,7 @@ const PR_KEYS: &[(&str, &str)] = &[
 
 const ISSUE_KEYS: &[(&str, &str)] = &[
     ("v", "View with comments"),
-    ("c", "Comment (e opens your editor)"),
+    ("c", "Comment"),
     ("x", "Close, or reopen if closed"),
     ("n", "New issue"),
     ("o", "Open in browser"),
@@ -66,7 +130,7 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
     ("j / k", "Move down / up"),
     ("gg / G", "First / last"),
     ("Ctrl-d / Ctrl-u", "Half a page down / up"),
-    ("l / Enter", "Open folder, or view file (bat or less)"),
+    ("l / Enter", "Open folder, or view file"),
     ("h / Backspace", "Up one folder"),
     ("d", "Download file into the current folder"),
     ("o", "Open on GitHub"),
@@ -78,41 +142,130 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
 const REPO_KEYS: &[(&str, &str)] = &[
     ("f", "Browse files and folders"),
     ("c", "Clone into the current folder"),
-    ("v", "View README in terminal"),
+    ("v", "View README"),
     ("o", "Open in browser"),
 ];
 
 const RUN_KEYS: &[(&str, &str)] = &[
-    ("v", "View jobs and steps"),
-    ("L", "Logs (failed steps only, if it failed)"),
-    ("w", "Watch live"),
+    ("v / w", "Open the run: jobs and steps, live while running"),
+    ("L", "Log (failed steps only, if it failed)"),
     ("e", "Rerun…"),
     ("x", "Cancel (while running)"),
     ("o", "Open in browser"),
 ];
 
-/// Draws the whole dashboard.
+const VIEWER_KEYS: &[(&str, &str)] = &[
+    ("j / k", "Scroll a line"),
+    ("Space / b", "Page down / up"),
+    ("Ctrl-d / Ctrl-u", "Half a page down / up"),
+    ("gg / G", "Top / bottom"),
+    ("/", "Find (Enter to search, Esc to cancel)"),
+    ("n / N", "Next / previous match"),
+    ("w", "Wrap long lines on or off"),
+    ("h / l", "Scroll sideways (when not wrapping)"),
+    ("q / Esc", "Back"),
+];
+
+const RUN_PANE_KEYS: &[(&str, &str)] = &[
+    ("j / k", "Select a job"),
+    ("Enter / l", "That job's log (once it has finished)"),
+    ("L", "The whole log (failed steps only, if it failed)"),
+    ("e", "Rerun…"),
+    ("x", "Cancel (while running)"),
+    ("o", "Open in browser"),
+    ("r", "Refresh now (it refreshes itself while running)"),
+    ("q / Esc", "Back"),
+];
+
+const SEARCH_KEYS: &[(&str, &str)] = &[
+    ("typing", "Search; results update when you pause"),
+    ("Enter / ↓", "Go to the results"),
+    ("/ or Esc", "Back to the search bar"),
+    ("Tab / Shift-Tab", "Repositories → Issues & PRs → Code"),
+    ("Ctrl-t", "This repository only, or all of GitHub"),
+    (
+        "Enter / v",
+        "View: README, issue with comments, file at the match",
+    ),
+    ("f", "Browse files (repositories and code)"),
+    ("c", "Clone (repositories)"),
+    ("s", "Star (repositories)"),
+    ("o", "Open in browser"),
+    ("q", "Close search (Esc in the search bar too)"),
+];
+
+/// Keys listed in a help overlay: a title, the screen's keys, and keys
+/// that work everywhere.
+type Help = (&'static str, KeyList, KeyList);
+
+/// `(key, description)` pairs.
+type KeyList = &'static [(&'static str, &'static str)];
+
+/// Draws the whole dashboard: the topmost screen (viewer, run pane, file
+/// browser, search, or the sections), the status bar, and any help.
 pub fn draw(frame: &mut Frame, app: &mut App) {
-    let [header, body, status, hints] = Layout::vertical([
+    app.width = frame.area().width;
+    let banner_height = if shows_sections(app) && banner_fits(frame.area()) {
+        BANNER_HEIGHT
+    } else {
+        0
+    };
+    let [banner, header, body, status, hints] = Layout::vertical([
+        Constraint::Length(banner_height),
         Constraint::Length(1),
         Constraint::Fill(1),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
     .areas(frame.area());
+    if banner_height > 0 {
+        draw_banner(frame, banner);
+    }
 
-    if let Some(browser) = app.browser.as_mut() {
+    let (title, keys, common): Help = if let Some(viewer) = app.viewer.as_mut() {
+        draw_viewer(frame, [header, body, hints], viewer);
+        (" Viewer keys ", VIEWER_KEYS, &[])
+    } else if let Some(pane) = app.run_pane.as_mut() {
+        draw_run_pane(frame, header, body, pane);
+        let hint = " j/k job · Enter job log · L whole log · e rerun · x cancel · o browser · r refresh · ? help · q back";
+        frame.render_widget(Line::from(hint).dark_gray(), hints);
+        (" Run keys ", RUN_PANE_KEYS, &[])
+    } else if let Some(pane) = app.checks.as_mut() {
+        panes::draw_checks(frame, header, body, pane);
+        let hint = " j/k check · Enter open run · o browser · r refresh · ? help · q back";
+        frame.render_widget(Line::from(hint).dark_gray(), hints);
+        (" Checks keys ", CHECKS_KEYS, &[])
+    } else if let Some(browser) = app.browser.as_mut() {
         draw_browser_header(frame, header, browser);
         draw_browser(frame, body, browser);
-        draw_status(frame, status, app);
         let hint = " j/k move · l open · h up · d download · o GitHub · b branch · r reload · ? help · q close";
         frame.render_widget(Line::from(hint).dark_gray(), hints);
-        if app.overlay == Overlay::Help {
-            draw_key_help(frame, " File browser keys ", BROWSER_KEYS, &[]);
-        }
+        (" File browser keys ", BROWSER_KEYS, &[])
+    } else if app.search.open {
+        draw_search(frame, header, body, &mut app.search);
+        frame.render_widget(Line::from(search_hint(&app.search)).dark_gray(), hints);
+        (" Search keys ", SEARCH_KEYS, &[])
+    } else {
+        draw_sections(frame, [header, body, hints], app);
+        let (title, keys) = section_keys(app.section);
+        (title, keys, COMMON_KEYS)
+    };
+    draw_status(frame, status, app);
+    if let Some(dialog) = &app.dialog {
+        panes::draw_dialog(frame, dialog);
+    }
+    if app.overlay == Overlay::Help {
+        draw_key_help(frame, title, keys, common);
+    }
+}
+
+fn draw_sections(frame: &mut Frame, [header, body, hints]: [Rect; 3], app: &mut App) {
+    draw_header(frame, header, app);
+    if app.section == Section::Local {
+        panes::draw_local(frame, body, app);
+        frame.render_widget(Line::from(panes::local_hint(&app.local)).dark_gray(), hints);
         return;
     }
-    draw_header(frame, header, app);
     let (list, detail) = if app.show_detail {
         let [list, detail] =
             Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)])
@@ -122,6 +275,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         (body, None)
     };
     match app.section {
+        Section::Local => {}
         Section::PullRequests => {
             draw_pr_list(frame, list, app);
             if let Some(area) = detail {
@@ -158,16 +312,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             }
         }
     }
-    draw_status(frame, status, app);
     let hint = match app.section {
+        Section::Local => "",
         Section::PullRequests => {
-            " h/l section · j/k move · Enter details · c checkout · d diff · R review · C comment · w checks · m merge · / search · s sync · ? help"
+            " h/l section · j/k move · Enter details · v view · d diff · c checkout · R review · C comment · w checks · m merge · / search · ? help"
         }
         Section::Issues => {
             " h/l section · j/k move · Enter details · v view · c comment · x close · n new · o browser · Tab list · / search · s sync · ? help"
         }
         Section::Actions => {
-            " h/l section · j/k move · Enter jobs · L logs · w watch · e rerun · x cancel · o browser · Tab list · / search · s sync · ? help"
+            " h/l section · j/k move · Enter jobs · v open run · L log · e rerun · x cancel · o browser · Tab list · / search · ? help"
         }
         Section::Releases => {
             " h/l section · j/k move · Enter notes & files · v view · d download · n new · x delete · o browser · / search · s sync · ? help"
@@ -177,26 +331,92 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
     };
     frame.render_widget(Line::from(hint).dark_gray(), hints);
-    if app.overlay == Overlay::Help {
-        draw_help(frame, app.section);
+}
+
+/// The `super-git` banner in block letters, drawn above the tabs.
+const BANNER: [&str; 6] = [
+    "███████╗██╗   ██╗██████╗ ███████╗██████╗        ██████╗ ██╗████████╗",
+    "██╔════╝██║   ██║██╔══██╗██╔════╝██╔══██╗      ██╔════╝ ██║╚══██╔══╝",
+    "███████╗██║   ██║██████╔╝█████╗  ██████╔╝█████╗██║  ███╗██║   ██║   ",
+    "╚════██║██║   ██║██╔═══╝ ██╔══╝  ██╔══██╗╚════╝██║   ██║██║   ██║   ",
+    "███████║╚██████╔╝██║     ███████╗██║  ██║      ╚██████╔╝██║   ██║   ",
+    "╚══════╝ ╚═════╝ ╚═╝     ╚══════╝╚═╝  ╚═╝       ╚═════╝ ╚═╝   ╚═╝   ",
+];
+
+/// Rows the banner takes: its lines plus a blank line below.
+const BANNER_HEIGHT: u16 = 7;
+
+/// Whether the dashboard's sections (not an overlaying screen) are shown.
+fn shows_sections(app: &App) -> bool {
+    app.viewer.is_none()
+        && app.run_pane.is_none()
+        && app.checks.is_none()
+        && app.browser.is_none()
+        && !app.search.open
+}
+
+/// Whether the terminal has room for the banner and a useful list below it.
+fn banner_fits(area: Rect) -> bool {
+    let width = BANNER[0].chars().count();
+    usize::from(area.width) >= width + 4 && area.height >= 30
+}
+
+/// Draws [`BANNER`] centered: the letters in the accent color, their
+/// shadow (the box-drawing edges) dimmer.
+fn draw_banner(frame: &mut Frame, area: Rect) {
+    let lines: Vec<Line> = BANNER
+        .iter()
+        .map(|row| {
+            let mut spans: Vec<Span> = Vec::new();
+            let mut run = String::new();
+            let mut solid = None;
+            for c in row.chars() {
+                let is_solid = c == '█';
+                if solid.is_some_and(|s| s != is_solid) {
+                    spans.push(banner_span(std::mem::take(&mut run), solid == Some(true)));
+                }
+                solid = Some(is_solid);
+                run.push(c);
+            }
+            spans.push(banner_span(run, solid == Some(true)));
+            Line::from(spans).centered()
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn banner_span(text: String, solid: bool) -> Span<'static> {
+    if solid {
+        Span::raw(text).fg(ACCENT).bold()
+    } else {
+        Span::raw(text).fg(Color::Indexed(24))
     }
 }
 
 fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
-    let mut spans = vec![
-        " super-git ".bold().fg(Color::Black).bg(ACCENT),
-        Span::raw(" "),
+    let mut spans = if area.y == 0 {
+        vec![
+            " super-git ".bold().fg(TAB_ACTIVE_TEXT).bg(ACCENT),
+            Span::raw(" "),
+        ]
+    } else {
+        // The banner above already says it.
+        vec![Span::raw(" ")]
+    };
+    spans.extend([
         Span::raw(app.repo.as_deref().unwrap_or("…")).bold(),
         Span::raw(" as ").dark_gray(),
-        Span::raw(app.account.as_deref().unwrap_or("…")).fg(ACCENT),
+        Span::raw(app.account.as_deref().unwrap_or("…"))
+            .fg(ACCOUNT)
+            .bold(),
         Span::raw("  "),
-    ];
+    ]);
     for section in Section::ALL {
         let label = format!(" {} ", section.label());
         spans.push(if section == app.section {
-            label.bold().fg(Color::Black).bg(ACCENT)
+            label.bold().fg(TAB_ACTIVE_TEXT).bg(TAB_ACTIVE)
         } else {
-            label.fg(ACCENT)
+            label.fg(TAB_IDLE)
         });
     }
     spans.push(Span::raw("  "));
@@ -213,7 +433,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
             .iter()
             .map(|f| (f.label(), *f == app.run_filter))
             .collect(),
-        Section::Releases => Vec::new(),
+        Section::Local | Section::Releases => Vec::new(),
         Section::Repos => RepoFilter::ALL
             .iter()
             .map(|f| (f.label(), *f == app.repo_filter))
@@ -512,17 +732,19 @@ fn draw_run_detail(
     );
 }
 
-/// A job line, followed by its failed or running steps.
-fn job_lines(job: &Job) -> Vec<Line<'_>> {
-    let state = job.state();
-    let elapsed = match (
-        time::parse_utc(&job.started_at),
-        time::parse_utc(&job.completed_at),
-    ) {
+/// How long something took, or has been going: `1m 20s`.
+fn elapsed(started: &str, completed: &str) -> String {
+    match (time::parse_utc(started), time::parse_utc(completed)) {
         (Some(start), Some(end)) => time::duration(end - start),
         (Some(start), None) => time::duration(time::now() - start),
         _ => String::new(),
-    };
+    }
+}
+
+/// A job line, followed by its failed or running steps.
+fn job_lines(job: &Job) -> Vec<Line<'_>> {
+    let state = job.state();
+    let elapsed = elapsed(&job.started_at, &job.completed_at);
     let mut lines = vec![Line::from(vec![
         Span::raw(format!("{} ", state.symbol())).fg(state_color(state)),
         Span::raw(job.name.as_str()),
@@ -740,7 +962,7 @@ fn short_ref(target: &str) -> &str {
 fn draw_browser_header(frame: &mut Frame, area: Rect, browser: &Browser) {
     let branch = browser.branch.as_deref().unwrap_or("…");
     let line = Line::from(vec![
-        " super-git ".bold().fg(Color::Black).bg(ACCENT),
+        app_badge(),
         Span::raw(" "),
         Span::raw(browser.location()).bold(),
         Span::raw("  on ").dark_gray(),
@@ -884,6 +1106,428 @@ fn draw_repo_detail(frame: &mut Frame, area: Rect, repo: Option<&Repository>) {
     );
 }
 
+fn app_badge() -> Span<'static> {
+    " super-git ".bold().fg(TAB_ACTIVE_TEXT).bg(ACCENT)
+}
+
+/// A one-line input with its cursor placed, or `placeholder` while empty.
+fn draw_input(
+    frame: &mut Frame,
+    area: Rect,
+    prefix: &str,
+    input: &TextInput,
+    placeholder: &str,
+    focused: bool,
+) {
+    let before: String = input.text().chars().take(input.cursor()).collect();
+    let line = if input.text().is_empty() {
+        Line::from(vec![
+            Span::raw(prefix.to_owned()).fg(ACCENT),
+            Span::raw(placeholder.to_owned()).dark_gray(),
+        ])
+    } else {
+        Line::from(vec![
+            Span::raw(prefix.to_owned()).fg(ACCENT),
+            Span::raw(input.text().to_owned()),
+        ])
+    };
+    frame.render_widget(line, area);
+    if focused {
+        let x = Span::raw(prefix).width() + Span::raw(before).width();
+        let x = area
+            .x
+            .saturating_add(u16::try_from(x).unwrap_or(u16::MAX))
+            .min(area.right().saturating_sub(1));
+        frame.set_cursor_position((x, area.y));
+    }
+}
+
+fn draw_viewer(frame: &mut Frame, [header, body, hints]: [Rect; 3], viewer: &mut Viewer) {
+    frame.render_widget(
+        Line::from(vec![
+            app_badge(),
+            Span::raw(" "),
+            Span::raw(viewer.title.clone()).bold(),
+        ]),
+        header,
+    );
+    let block = list_block(format!(" {} ", viewer.title));
+    let inner = block.inner(body);
+    viewer.page = usize::from(inner.height).max(1);
+    viewer.width = usize::from(inner.width).max(1);
+    viewer.top = viewer.top.min(viewer.max_top());
+    let paragraph = match &viewer.content {
+        Content::Loading => Paragraph::new("Loading…".dark_gray()),
+        Content::Failed(err) => {
+            Paragraph::new(Text::from(err.as_str()).red()).wrap(Wrap { trim: false })
+        }
+        Content::Ready(lines) => {
+            let end = (viewer.top + viewer.page).min(lines.len());
+            let shown: Vec<Line> = lines[viewer.top..end]
+                .iter()
+                .enumerate()
+                .map(|(i, line)| {
+                    if viewer.mark == Some(viewer.top + i) {
+                        let mut line = line.clone();
+                        for span in &mut line.spans {
+                            span.style = span.style.bg(Color::Indexed(238));
+                        }
+                        line.spans.insert(0, Span::raw("").bg(Color::Indexed(238)));
+                        line.style = line.style.bg(Color::Indexed(238));
+                        line
+                    } else {
+                        line.clone()
+                    }
+                })
+                .collect();
+            let position = format!(" {}-{} of {} ", viewer.top + 1, end, lines.len());
+            let paragraph = Paragraph::new(shown);
+            let paragraph = if viewer.wrap {
+                paragraph.wrap(Wrap { trim: false })
+            } else {
+                paragraph.scroll((0, u16::try_from(viewer.left).unwrap_or(u16::MAX)))
+            };
+            frame.render_widget(
+                paragraph
+                    .block(block.title_bottom(Line::from(position).right_aligned().dark_gray())),
+                body,
+            );
+            draw_viewer_hints(frame, hints, viewer);
+            return;
+        }
+    };
+    frame.render_widget(paragraph.block(block), body);
+    draw_viewer_hints(frame, hints, viewer);
+}
+
+fn draw_viewer_hints(frame: &mut Frame, area: Rect, viewer: &Viewer) {
+    if let Some(find) = &viewer.find {
+        draw_input(
+            frame,
+            area,
+            " Find: ",
+            find,
+            "type, then Enter (Esc cancels)",
+            true,
+        );
+        return;
+    }
+    let wrap = if viewer.wrap {
+        "w no-wrap"
+    } else {
+        "w wrap · h/l sideways"
+    };
+    let hint = format!(
+        " j/k scroll · Space/b page · gg/G top/bottom · / find · n/N next/prev · {wrap} · ? help · q back"
+    );
+    frame.render_widget(Line::from(hint).dark_gray(), area);
+}
+
+fn draw_run_pane(frame: &mut Frame, header: Rect, body: Rect, pane: &mut RunPane) {
+    let mut title = vec![app_badge(), Span::raw(" ")];
+    let Some(details) = pane.details.as_ref() else {
+        title.push(Span::raw(format!("Run {}", pane.run_id)).bold());
+        frame.render_widget(Line::from(title), header);
+        let text = pane.error.as_deref().map_or_else(
+            || Line::from("Loading run…").dark_gray(),
+            |err| Line::from(err.to_owned()).red(),
+        );
+        frame.render_widget(
+            Paragraph::new(text).block(list_block(" Run ".to_owned())),
+            body,
+        );
+        return;
+    };
+    let run = &details.run;
+    let state = run.state();
+    title.push(Span::raw(format!("{} #{}", run.workflow_name, run.number)).bold());
+    title.push(Span::raw("  "));
+    title.push(state_span(state));
+    if state.is_active() {
+        title.push(Span::raw("  · live").fg(Color::Yellow));
+    }
+    frame.render_widget(Line::from(title), header);
+
+    let [summary, panes] =
+        Layout::vertical([Constraint::Length(4), Constraint::Fill(1)]).areas(body);
+    let attempt = if run.attempt > 1 {
+        format!(" · attempt {}", run.attempt)
+    } else {
+        String::new()
+    };
+    let facts = format!(
+        "on {} · {} · started {}{attempt}",
+        run.head_branch,
+        run.event,
+        time::ago(&run.created_at, time::now())
+    );
+    let mut lines = vec![
+        Line::from(run.display_title.as_str()).bold(),
+        Line::from(facts).dark_gray(),
+    ];
+    if let Some(err) = &pane.error {
+        lines.push(Line::from(format!("Refresh failed: {err}")).red());
+    } else {
+        lines.push(Line::from(run.url.as_str()).dark_gray().underlined());
+    }
+    frame.render_widget(
+        Paragraph::new(lines).block(Block::new().padding(ratatui::widgets::Padding::horizontal(1))),
+        summary,
+    );
+
+    let [jobs_area, steps_area] =
+        Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)]).areas(panes);
+    let jobs = &details.jobs;
+    let block = list_block(format!(" Jobs ({}) ", jobs.len()));
+    if jobs.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No jobs yet.".dark_gray()).block(block),
+            jobs_area,
+        );
+    } else {
+        let rows = jobs.iter().map(|job| {
+            Row::new([
+                Cell::from(state_span(job.state())),
+                Cell::from(job.name.as_str()),
+                Cell::from(elapsed(&job.started_at, &job.completed_at)).dark_gray(),
+            ])
+        });
+        let table = Table::new(
+            rows,
+            [
+                Constraint::Length(11),
+                Constraint::Fill(1),
+                Constraint::Length(8),
+            ],
+        );
+        frame.render_stateful_widget(styled_table(table, block), jobs_area, &mut pane.jobs);
+    }
+
+    draw_steps(
+        frame,
+        steps_area,
+        jobs.get(pane.jobs.selected().unwrap_or(0)),
+    );
+}
+
+/// Every step of `job`, with its state and how long it took.
+fn draw_steps(frame: &mut Frame, area: Rect, job: Option<&Job>) {
+    let block = list_block(job.map_or_else(|| " Steps ".to_owned(), |j| format!(" {} ", j.name)));
+    let lines: Vec<Line> = match job {
+        None => Vec::new(),
+        Some(job) if job.steps.is_empty() => vec![Line::from("No steps yet.").dark_gray()],
+        Some(job) => job
+            .steps
+            .iter()
+            .map(|step| {
+                let state = step.state();
+                let name = Span::raw(step.name.as_str());
+                let name = if state == RunState::InProgress {
+                    name.bold().fg(Color::Yellow)
+                } else {
+                    name
+                };
+                Line::from(vec![
+                    Span::raw(format!("{} ", state.symbol())).fg(state_color(state)),
+                    name,
+                    Span::raw(format!(
+                        "  {}",
+                        elapsed(&step.started_at, &step.completed_at)
+                    ))
+                    .dark_gray(),
+                ])
+            })
+            .collect(),
+    };
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_search(frame: &mut Frame, header: Rect, body: Rect, search: &mut Search) {
+    let mut spans = vec![
+        app_badge(),
+        Span::raw(" Search GitHub ").bold(),
+        Span::raw(" "),
+    ];
+    for kind in Kind::ALL {
+        let label = format!(" {} ", kind.label());
+        spans.push(if kind == search.kind {
+            label.bold().fg(Color::Black).bg(ACCENT)
+        } else {
+            label.fg(ACCENT)
+        });
+    }
+    if search.kind != Kind::Repos {
+        spans.push(Span::raw("   "));
+        match (search.scope(), search.here.as_deref()) {
+            (Some(repo), _) => {
+                spans.push(Span::raw(format!("in {repo}")).magenta());
+                spans.push(Span::raw("  (Ctrl-t: all of GitHub)").dark_gray());
+            }
+            (None, Some(_)) => {
+                spans.push(Span::raw("in all of GitHub").magenta());
+                spans.push(Span::raw("  (Ctrl-t: this repository)").dark_gray());
+            }
+            (None, None) => spans.push(Span::raw("in all of GitHub").magenta()),
+        }
+    }
+    frame.render_widget(Line::from(spans), header);
+
+    let [bar, results] = Layout::vertical([Constraint::Length(3), Constraint::Fill(1)]).areas(body);
+    let focused = search.focus == Focus::Input;
+    let border = if focused { ACCENT } else { Color::DarkGray };
+    let block = Block::bordered()
+        .title(" Search ")
+        .border_style(Style::new().fg(border));
+    let inner = block.inner(bar);
+    frame.render_widget(block, bar);
+    draw_input(
+        frame,
+        inner,
+        "› ",
+        &search.input,
+        search.kind.placeholder(),
+        focused,
+    );
+
+    let count = search.result_count();
+    let block = list_block(format!(" {} ({count}) ", search.kind.label()));
+    if count == 0 {
+        let line = if let Some(err) = &search.error {
+            Line::from(err.as_str()).red()
+        } else if search.loading() {
+            Line::from("Searching…").dark_gray()
+        } else if search.input.text().trim().chars().count() < 2 {
+            Line::from("Type to search; results appear when you pause.").dark_gray()
+        } else {
+            Line::from("No results.").dark_gray()
+        };
+        frame.render_widget(
+            Paragraph::new(line).wrap(Wrap { trim: false }).block(block),
+            results,
+        );
+        return;
+    }
+    let block = if search.loading() {
+        block.title_bottom(Line::from(" searching… ").right_aligned().dark_gray())
+    } else {
+        block
+    };
+    draw_search_results(frame, results, block, search);
+}
+
+fn draw_search_results(frame: &mut Frame, results: Rect, block: Block<'_>, search: &mut Search) {
+    let now = time::now();
+    match search.kind {
+        Kind::Repos => {
+            let rows = search.repos.items.iter().map(|hit| {
+                Row::new([
+                    Cell::from(hit.full_name.as_str()).fg(ACCENT),
+                    Cell::from(format!("★ {}", hit.stargazers_count)).yellow(),
+                    Cell::from(hit.language.as_str()).magenta(),
+                    Cell::from(hit.description.as_str()),
+                ])
+            });
+            let table = Table::new(
+                rows,
+                [
+                    Constraint::Fill(2),
+                    Constraint::Length(9),
+                    Constraint::Length(12),
+                    Constraint::Fill(3),
+                ],
+            );
+            frame.render_stateful_widget(
+                styled_table(table, block),
+                results,
+                &mut search.repos.table,
+            );
+        }
+        Kind::Issues => {
+            let rows = search.issues.items.iter().map(|hit| {
+                let number = Cell::from(format!("#{}", hit.number));
+                let number = if hit.state == "open" {
+                    number.fg(Color::Green)
+                } else {
+                    number.dark_gray()
+                };
+                let kind = if hit.is_pull_request {
+                    Cell::from("PR").magenta()
+                } else {
+                    Cell::from("issue").dark_gray()
+                };
+                let comments = if hit.comments_count > 0 {
+                    format!("💬 {}", hit.comments_count)
+                } else {
+                    String::new()
+                };
+                Row::new([
+                    number,
+                    kind,
+                    Cell::from(hit.title.as_str()),
+                    Cell::from(hit.repository.name_with_owner.as_str()).fg(ACCENT),
+                    Cell::from(comments).dark_gray(),
+                    Cell::from(time::ago(&hit.updated_at, now)).dark_gray(),
+                ])
+            });
+            let table = Table::new(
+                rows,
+                [
+                    Constraint::Length(7),
+                    Constraint::Length(5),
+                    Constraint::Fill(3),
+                    Constraint::Fill(1),
+                    Constraint::Length(6),
+                    Constraint::Length(9),
+                ],
+            );
+            frame.render_stateful_widget(
+                styled_table(table, block),
+                results,
+                &mut search.issues.table,
+            );
+        }
+        Kind::Code => {
+            let rows = search.code.items.iter().map(|hit| {
+                Row::new([
+                    Cell::from(hit.repository.name_with_owner.as_str()).fg(ACCENT),
+                    Cell::from(hit.path.as_str()),
+                    Cell::from(hit.first_line().unwrap_or_default().to_owned()).dark_gray(),
+                ])
+            });
+            let table = Table::new(
+                rows,
+                [
+                    Constraint::Fill(1),
+                    Constraint::Fill(2),
+                    Constraint::Fill(2),
+                ],
+            );
+            frame.render_stateful_widget(
+                styled_table(table, block),
+                results,
+                &mut search.code.table,
+            );
+        }
+    }
+}
+
+fn search_hint(search: &Search) -> &'static str {
+    match (search.focus, search.kind) {
+        (Focus::Input, _) => {
+            " type to search · Enter/↓ results · Tab repos/issues/code · Ctrl-t this repo or all · Esc close"
+        }
+        (Focus::Results, Kind::Repos) => {
+            " j/k move · Enter README · f files · c clone · s star · o browser · / edit search · Tab kind · ? help · q close"
+        }
+        (Focus::Results, Kind::Issues) => {
+            " j/k move · Enter view · o browser · / edit search · Tab kind · Ctrl-t scope · ? help · q close"
+        }
+        (Focus::Results, Kind::Code) => {
+            " j/k move · Enter view file · f folder · o GitHub · / edit search · Tab kind · Ctrl-t scope · ? help · q close"
+        }
+    }
+}
+
 fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
     let line = match &app.status {
         Some(status) => {
@@ -900,15 +1544,15 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(line, area);
 }
 
-fn draw_help(frame: &mut Frame, section: Section) {
-    let (title, section_keys) = match section {
+fn section_keys(section: Section) -> (&'static str, KeyList) {
+    match section {
+        Section::Local => (" Local repository keys ", LOCAL_KEYS),
         Section::PullRequests => (" Pull request keys ", PR_KEYS),
         Section::Issues => (" Issue keys ", ISSUE_KEYS),
         Section::Actions => (" Actions keys ", RUN_KEYS),
         Section::Releases => (" Release keys ", RELEASE_KEYS),
         Section::Repos => (" Repository keys ", REPO_KEYS),
-    };
-    draw_key_help(frame, title, section_keys, COMMON_KEYS);
+    }
 }
 
 fn draw_key_help(

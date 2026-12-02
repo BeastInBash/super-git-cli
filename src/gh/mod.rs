@@ -28,7 +28,7 @@ use issue::{Issue, IssueFilter, RepoLabel};
 use pr::{PrFilter, PullRequest};
 use release::{Release, ReleaseDetails};
 use repo::{License, RepoFilter, Repository, SearchResult};
-use run::{Job, RunQuery, Workflow, WorkflowRun};
+use run::{Job, RunDetails, RunQuery, Workflow, WorkflowRun};
 
 /// The repository `gh` resolved for the current directory (or `--repo`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -190,6 +190,28 @@ impl<R: Runner> Gh<R> {
             command: cmd.summary(),
             source,
         })
+    }
+
+    /// Fetches a run with its jobs and steps.
+    ///
+    /// # Errors
+    /// Fails if `gh` fails or returns unexpected JSON.
+    pub fn run_details(&self, run_id: u64) -> Result<RunDetails, GhError> {
+        self.json(&run::details(run_id))
+    }
+
+    /// The log of a finished job, color codes included.
+    ///
+    /// # Errors
+    /// Fails if `gh` fails, e.g. while the job is still running.
+    pub fn job_log(&self, job_id: u64) -> Result<String, GhError> {
+        match self.runner.capture(&run::job_log(job_id, true)) {
+            // `gh` older than the flag: ask again without it.
+            Err(GhError::Failed { stderr, .. }) if stderr.contains("unknown flag") => {
+                self.runner.capture(&run::job_log(job_id, false))
+            }
+            result => result,
+        }
     }
 
     /// Lists the repository's active workflows.

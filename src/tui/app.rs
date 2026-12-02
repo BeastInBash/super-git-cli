@@ -1,22 +1,34 @@
 //! Dashboard state and key handling, free of any terminal I/O.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::text::Line;
 use ratatui::widgets::TableState;
 
 use super::browser::{Browser, BrowserAction};
+use super::checks_pane::ChecksPane;
+use super::dialog::{Answer, Dialog, Outcome};
+use super::local_view::{GitJob, LocalKey, LocalView, PreviewKey};
+use super::run_pane::RunPane;
+use super::search::{HitAction, Results, Search, SearchAction};
+use super::viewer::{Viewer, ViewerAction};
+use crate::gh::auth::Account;
 use crate::gh::contents::Entry;
 use crate::gh::issue::{Issue, IssueFilter};
+use crate::gh::pr::{MergeMethod, ReviewKind};
 use crate::gh::pr::{PrFilter, PullRequest};
 use crate::gh::release::{Release, ReleaseDetails};
 use crate::gh::repo::{RepoFilter, Repository};
-use crate::gh::run::{Job, RunFilter, RunState, RunView, WorkflowRun};
+use crate::gh::run::{Job, RunDetails, RunFilter, RunState, RunView, WorkflowRun};
 use crate::gh::{GhError, Repo};
+use crate::local::{FileStatus, Operation, Snapshot};
 
 /// The dashboard's top-level areas.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Section {
-    /// Pull requests.
+    /// The repository on disk: files, branches, commits, stashes.
     #[default]
+    Local,
+    /// Pull requests.
     PullRequests,
     /// Issues.
     Issues,
@@ -30,7 +42,8 @@ pub enum Section {
 
 impl Section {
     /// Every section, in tab order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
+        Self::Local,
         Self::PullRequests,
         Self::Issues,
         Self::Actions,
@@ -41,6 +54,7 @@ impl Section {
     /// The tab label.
     pub fn label(self) -> &'static str {
         match self {
+            Self::Local => "Local",
             Self::PullRequests => "Pull requests",
             Self::Issues => "Issues",
             Self::Actions => "Actions",
@@ -84,10 +98,12 @@ pub enum PrAction {
 /// What to do with a workflow run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunAction {
-    /// Show it (summary, logs or browser).
+    /// Show it (jobs pane, logs or browser).
     View(RunView),
-    /// Follow it live.
+    /// Follow it live in the run pane (or refresh the pane).
     Watch,
+    /// Show the log of the job with this id.
+    JobLog(u64),
     /// Rerun it; carries its state to decide what to offer.
     Rerun(RunState),
     /// Cancel it.
@@ -133,6 +149,109 @@ pub enum RepoAction {
     Open,
 }
 
+/// What a dialog's answer is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Purpose {
+    /// `git init` here.
+    Init,
+    /// Commit (staging everything first if `all`).
+    Commit {
+        /// Stage every change first.
+        all: bool,
+    },
+    /// Add the staged changes to the last commit.
+    Amend,
+    /// Throw away a file's changes.
+    Discard(FileStatus),
+    /// Throw away every change.
+    DiscardAll,
+    /// Stash every change, under the name typed.
+    StashAll,
+    /// Delete a stash entry.
+    StashDrop(String),
+    /// Add a path to `.gitignore`.
+    Ignore(String),
+    /// Create a branch (at this commit, or the current one) and switch to it.
+    NewBranch(Option<String>),
+    /// Delete a branch.
+    DeleteBranch {
+        /// The branch.
+        name: String,
+        /// Even if it is not merged.
+        force: bool,
+    },
+    /// Rename a branch.
+    RenameBranch(String),
+    /// Merge a branch into the current one.
+    Merge(String),
+    /// Rebase the current branch onto another.
+    Rebase(String),
+    /// Check out a commit (detached HEAD).
+    CheckoutCommit(String),
+    /// Revert a commit.
+    Revert(String),
+    /// Reset the branch to a commit (soft / mixed / hard).
+    Reset(String),
+    /// Tag a commit.
+    Tag(String),
+    /// Resolve a conflicted file.
+    Resolve(String),
+    /// Continue, abort or skip an unfinished operation.
+    Operation(Operation),
+    /// Force-push after a rejected push.
+    ForcePush,
+    /// Pull diverged branches by merging or rebasing.
+    PullHow,
+    /// Commit everything, pull and push (`s`).
+    SyncCommit,
+    /// Pull and push (`s`, nothing to commit).
+    Sync,
+    /// Run a `gh` command typed in the palette.
+    GhCommand,
+    /// Run a `git` command typed in the palette.
+    GitCommand,
+    /// Merge a PR: pick the method.
+    PrMerge(u64),
+    /// Merge a PR: keep or delete its branch.
+    PrMergeBranch(u64, MergeMethod),
+    /// Review a PR: pick the kind.
+    PrReview(u64),
+    /// Review a PR: the message.
+    PrReviewBody(u64, ReviewKind),
+    /// Comment on a PR.
+    PrComment(u64),
+    /// Comment on an issue.
+    IssueComment(u64),
+    /// Close an issue: pick the reason.
+    IssueClose(u64),
+    /// Reopen an issue.
+    IssueReopen(u64),
+    /// New issue: the title.
+    NewIssue,
+    /// New issue: the description, for this title.
+    NewIssueBody(String),
+    /// New release: pick a suggested tag (these), or type one.
+    ReleaseTag(Vec<String>),
+    /// New release: type the tag.
+    ReleaseTagTyped,
+    /// New release: how to write the notes, for this tag.
+    ReleaseNotes(String),
+    /// New release: the notes typed, for this tag.
+    ReleaseNotesText(String),
+    /// Download from a release.
+    ReleaseDownload(String),
+    /// Delete a release.
+    ReleaseDelete(String),
+    /// Rerun a run (failed jobs or all).
+    Rerun(u64),
+    /// Cancel a run.
+    CancelRun(u64),
+    /// Switch to one of these accounts.
+    SwitchAccount(Vec<Account>),
+    /// Browse one of these branches in the file browser.
+    BrowserBranch(Vec<String>),
+}
+
 /// Something the event loop must do in response to a key press.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -140,14 +259,28 @@ pub enum Action {
     None,
     /// Reload the current section's list.
     Refresh,
+    /// Show this in the status bar.
+    Notice(&'static str),
     /// Choose another GitHub account.
     SwitchAccount,
     /// Commit, pull and push the repository in the current folder.
     Sync,
     /// Something for the file browser to do.
     Browser(BrowserAction),
-    /// Search GitHub.
-    Search,
+    /// Act on a search result.
+    Hit(Box<HitAction>),
+    /// A dialog was answered.
+    Answer(Box<(Purpose, Answer)>),
+    /// Run git in the local repository.
+    Git(GitJob),
+    /// Show the Local preview full-screen.
+    ShowPreview,
+    /// Copy text to the clipboard.
+    Copy(String),
+    /// Open a web address in the browser.
+    OpenUrl(String),
+    /// Reload the checks pane now.
+    RefreshChecks,
     /// Act on the pull request with this number.
     Pr(PrAction, u64),
     /// Act on the issue with this number.
@@ -220,12 +353,10 @@ pub enum Message {
         /// The entries or the failure.
         result: Result<Vec<Entry>, GhError>,
     },
-    /// A file's contents arrived, to view or save (handled by the dashboard).
+    /// A file to save into the current folder arrived (handled by the dashboard).
     File {
         /// The file's path in the repository.
         path: String,
-        /// Save it into the current folder instead of viewing it.
-        save: bool,
         /// The file's bytes or the failure.
         result: Result<Vec<u8>, GhError>,
     },
@@ -235,6 +366,65 @@ pub enum Message {
         run_id: u64,
         /// The loaded jobs or the failure.
         result: Result<Vec<Job>, GhError>,
+    },
+    /// The run pane's run finished loading.
+    RunDetails {
+        /// The run.
+        run_id: u64,
+        /// The run and its jobs, or the failure.
+        result: Box<Result<RunDetails, GhError>>,
+    },
+    /// Text for the viewer finished loading.
+    Viewer {
+        /// The viewer's request id; stale results are dropped.
+        request: u64,
+        /// The lines, or why there are none.
+        result: Result<Vec<Line<'static>>, String>,
+        /// A line (0-based) to highlight and scroll to.
+        mark: Option<usize>,
+    },
+    /// Search results arrived.
+    Search {
+        /// The results list's request id; stale results are dropped.
+        request: u64,
+        /// What was found.
+        results: Results,
+    },
+    /// The local repository was read.
+    Local(Result<Snapshot, String>),
+    /// The Local preview finished loading.
+    LocalPreview {
+        /// What it shows.
+        key: PreviewKey,
+        /// The lines, or why there are none.
+        result: Result<Vec<Line<'static>>, String>,
+    },
+    /// A git job finished.
+    GitDone {
+        /// The job.
+        job: GitJob,
+        /// Its success message, or git's error.
+        result: Result<String, String>,
+    },
+    /// The logged-in accounts were listed (for switching).
+    Accounts(Result<Vec<Account>, GhError>),
+    /// A repository's branches were listed (for the file browser).
+    Branches(Result<Vec<String>, GhError>),
+    /// An account switch finished.
+    Switched(Result<Account, String>),
+    /// The checks pane's pull request was loaded.
+    Checks {
+        /// The pull request's number.
+        number: u64,
+        /// It, with its checks, or the failure.
+        result: Box<Result<PullRequest, GhError>>,
+    },
+    /// A background task (clone, star, …) finished.
+    Finished {
+        /// What to tell the user: success or failure.
+        result: Result<String, String>,
+        /// A section whose list should reload afterwards.
+        reload: Option<Section>,
     },
 }
 
@@ -405,6 +595,22 @@ pub struct App {
     pub jobs: Option<JobsView>,
     /// The file browser, when open; it covers the sections.
     pub browser: Option<Browser>,
+    /// The search screen (kept while hidden, to return to the last search).
+    pub search: Search,
+    /// The live run pane, when open; it covers everything but the viewer.
+    pub run_pane: Option<RunPane>,
+    /// The text viewer, when open; it covers everything.
+    pub viewer: Option<Viewer>,
+    /// The terminal's width, recorded while drawing.
+    pub width: u16,
+    /// The Local section (the repository on disk).
+    pub local: LocalView,
+    /// The open dialog, which takes every key.
+    pub dialog: Option<Dialog>,
+    /// The live checks pane, when open.
+    pub checks: Option<ChecksPane>,
+    /// The last request id handed out by [`App::next_request`].
+    requests: u64,
     /// Whether the detail pane is open.
     pub show_detail: bool,
     /// Which overlay, if any, covers the dashboard.
@@ -443,12 +649,40 @@ impl App {
         self.repos.selected()
     }
 
-    /// Whether the visible section is loading.
+    /// A fresh id for a viewer load.
+    pub fn next_request(&mut self) -> u64 {
+        self.requests += 1;
+        self.requests
+    }
+
+    /// Opens the viewer with nothing in it yet; returns the id its load
+    /// must carry.
+    pub fn open_viewer(&mut self, title: impl Into<String>) -> u64 {
+        let request = self.next_request();
+        self.viewer = Some(Viewer::new(title, request));
+        request
+    }
+
+    /// Opens the run pane on `run_id` (or keeps it, if it shows that run).
+    pub fn open_run_pane(&mut self, run_id: u64) {
+        if self.run_pane.as_ref().is_none_or(|p| p.run_id != run_id) {
+            self.run_pane = Some(RunPane::new(run_id));
+        }
+    }
+
+    /// Whether the visible screen is loading.
     pub fn loading(&self) -> bool {
         if let Some(browser) = &self.browser {
             return browser.entries.loading;
         }
+        if self.search.open {
+            return self.search.loading();
+        }
+        if self.section == Section::Local {
+            return self.local.loading;
+        }
         match self.section {
+            Section::Local => self.local.loading,
             Section::PullRequests => self.prs.loading,
             Section::Issues => self.issues.loading,
             Section::Actions => self.runs.loading,
@@ -507,10 +741,15 @@ impl App {
 
     /// Sets the status-bar message.
     pub fn set_status(&mut self, kind: StatusKind, text: impl Into<String>) {
-        self.status = Some(Status {
-            kind,
-            text: text.into(),
-        });
+        // One line: git and gh errors often span several.
+        let text: String = text.into();
+        let text = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        self.status = Some(Status { kind, text });
     }
 
     /// Applies a result from a background worker.
@@ -520,7 +759,6 @@ impl App {
                 self.repo = Some(repo.full_name);
                 None
             }
-            Message::Repo(Err(err)) => Some(err),
             Message::PullRequests { request, result } => {
                 self.prs.finish(request, result, |pr| pr.number)
             }
@@ -551,11 +789,60 @@ impl App {
                 .browser
                 .as_mut()
                 .and_then(|browser| browser.finish(request, branch, result)),
-            // The dashboard handles files itself, since viewing one needs the terminal.
-            Message::File { .. } => None,
             Message::Jobs { run_id, result } => {
                 if let Some(view) = self.jobs.as_mut().filter(|v| v.run_id == run_id) {
                     view.jobs = Some(result.map_err(|err| err.to_string()));
+                }
+                None
+            }
+            Message::RunDetails { run_id, result } => {
+                if let Some(pane) = self.run_pane.as_mut().filter(|p| p.run_id == run_id) {
+                    pane.finish(*result);
+                }
+                None
+            }
+            Message::Viewer {
+                request,
+                result,
+                mark,
+            } => {
+                if let Some(viewer) = self.viewer.as_mut() {
+                    viewer.finish(request, result, mark);
+                }
+                None
+            }
+            Message::Search { request, results } => {
+                self.search.finish(request, results);
+                None
+            }
+            Message::Local(result) => {
+                self.local.finish(result);
+                None
+            }
+            Message::LocalPreview { key, result } => {
+                if self.local.preview.key.as_ref() == Some(&key) {
+                    self.local.preview.lines = Some(result);
+                }
+                None
+            }
+            Message::Checks { number, result } => {
+                if let Some(pane) = self.checks.as_mut().filter(|p| p.number == number) {
+                    pane.finish(*result);
+                }
+                None
+            }
+            // The dashboard handles these itself. A repository that isn't on
+            // GitHub needs no message: the lists say so when opened.
+            Message::Repo(Err(_))
+            | Message::File { .. }
+            | Message::GitDone { .. }
+            | Message::Accounts(_)
+            | Message::Branches(_)
+            | Message::Switched(_) => None,
+            Message::Finished { result, .. } => {
+                match result {
+                    Ok(text) => self.set_status(StatusKind::Success, text),
+                    Err(text) => self.set_status(StatusKind::Error, text),
                 }
                 None
             }
@@ -571,14 +858,9 @@ impl App {
     /// `gg`/`G` jump to the top/bottom, `Ctrl-d`/`Ctrl-u` move half a page.
     /// Arrow keys keep working as a fallback.
     pub fn handle_key(&mut self, key: KeyEvent) -> Action {
-        let after_g = std::mem::take(&mut self.pending_g);
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            match key.code {
-                KeyCode::Char('c') => self.should_quit = true,
-                KeyCode::Char('d') => self.move_selection(HALF_PAGE),
-                KeyCode::Char('u') => self.move_selection(-HALF_PAGE),
-                _ => {}
-            }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('c') {
+            self.should_quit = true;
             return Action::None;
         }
         if self.overlay == Overlay::Help {
@@ -586,10 +868,43 @@ impl App {
             self.overlay = Overlay::None;
             return Action::None;
         }
+        if let Some(action) = self.layer_key(key) {
+            return action;
+        }
+        let after_g = std::mem::take(&mut self.pending_g);
         if self.browser.is_some() {
+            if ctrl {
+                self.ctrl_key(key);
+                return Action::None;
+            }
             return self.browser_key(key, after_g);
         }
+        if self.search.open {
+            if key.code == KeyCode::Char('?') && self.search.focus == super::search::Focus::Results
+            {
+                self.overlay = Overlay::Help;
+                return Action::None;
+            }
+            return match self.search.handle_key(key) {
+                SearchAction::None => Action::None,
+                SearchAction::Close => {
+                    self.search.open = false;
+                    Action::None
+                }
+                SearchAction::Hit(hit) => Action::Hit(Box::new(hit)),
+            };
+        }
+        if self.section == Section::Local
+            && let Some(action) = self.local_key(key)
+        {
+            return action;
+        }
+        if ctrl {
+            self.ctrl_key(key);
+            return Action::None;
+        }
         match key.code {
+            KeyCode::Char(c @ (':' | '!')) => self.open_palette(c),
             KeyCode::Esc if self.show_detail => self.show_detail = false,
             KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
             KeyCode::Char('?') => self.overlay = Overlay::Help,
@@ -605,11 +920,12 @@ impl App {
             KeyCode::Tab => return self.next_filter(),
             KeyCode::Char(c @ '1'..='9') => return self.select_filter(usize::from(c as u8 - b'1')),
             KeyCode::Char('r') => return Action::Refresh,
-            KeyCode::Char('a') => return Action::SwitchAccount,
+            KeyCode::Char('a' | '@') => return Action::SwitchAccount,
             KeyCode::Char('s') => return Action::Sync,
-            KeyCode::Char('/') => return Action::Search,
+            KeyCode::Char('/') => self.search.show(self.repo.clone()),
             KeyCode::Char(c) => {
                 return match self.section {
+                    Section::Local => Action::None,
                     Section::PullRequests => self.pr_key(c),
                     Section::Issues => self.issue_key(c),
                     Section::Actions => self.run_key(c),
@@ -620,6 +936,23 @@ impl App {
             _ => {}
         }
         Action::None
+    }
+
+    fn ctrl_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('d') => self.move_selection(HALF_PAGE),
+            KeyCode::Char('u') => self.move_selection(-HALF_PAGE),
+            _ => {}
+        }
+    }
+
+    /// Shows a notice in the status bar instead of passing it on.
+    fn notice(&mut self, action: Action) -> Action {
+        if let Action::Notice(text) = action {
+            self.set_status(StatusKind::Info, text);
+            return Action::None;
+        }
+        action
     }
 
     fn pr_key(&self, key: char) -> Action {
@@ -663,6 +996,7 @@ impl App {
         let state = run.state();
         let action = match key {
             'v' => RunAction::View(RunView::Summary),
+            'L' if state.is_active() => RunAction::Watch,
             'L' if state == RunState::Failure => RunAction::View(RunView::FailedLogs),
             'L' => RunAction::View(RunView::FullLogs),
             'o' => RunAction::View(RunView::Web),
@@ -750,6 +1084,7 @@ impl App {
         }
         self.section = section;
         let list_loaded = match section {
+            Section::Local => self.local.snapshot.is_some() || self.local.loading,
             Section::PullRequests => self.prs.loaded || self.prs.loading,
             Section::Issues => self.issues.loaded || self.issues.loading,
             Section::Actions => self.runs.loaded || self.runs.loading,
@@ -763,18 +1098,117 @@ impl App {
         }
     }
 
+    /// Routes a key to the dialog, viewer, run pane or checks pane, when
+    /// one is open.
+    fn layer_key(&mut self, key: KeyEvent) -> Option<Action> {
+        if let Some(dialog) = self.dialog.as_mut() {
+            return Some(match dialog.handle_key(key) {
+                Outcome::Open => Action::None,
+                Outcome::Cancelled => {
+                    self.dialog = None;
+                    Action::None
+                }
+                Outcome::Done(answer) => {
+                    let purpose = dialog.purpose.clone();
+                    self.dialog = None;
+                    Action::Answer(Box::new((purpose, answer)))
+                }
+            });
+        }
+        if let Some(viewer) = self.viewer.as_mut() {
+            if key.code == KeyCode::Char('?') && viewer.find.is_none() {
+                self.overlay = Overlay::Help;
+                return Some(Action::None);
+            }
+            match viewer.handle_key(key) {
+                ViewerAction::None => {}
+                ViewerAction::Close => self.viewer = None,
+                ViewerAction::Notice(text) => self.set_status(StatusKind::Info, text),
+            }
+            return Some(Action::None);
+        }
+        if let Some(pane) = self.run_pane.as_mut() {
+            return Some(match key.code {
+                KeyCode::Char('q') | KeyCode::Esc => {
+                    self.run_pane = None;
+                    Action::None
+                }
+                KeyCode::Char('?') => {
+                    self.overlay = Overlay::Help;
+                    Action::None
+                }
+                _ => {
+                    let action = pane.handle_key(key);
+                    self.notice(action)
+                }
+            });
+        }
+        if let Some(pane) = self.checks.as_mut() {
+            return Some(match key.code {
+                KeyCode::Char('q') | KeyCode::Esc => {
+                    self.checks = None;
+                    Action::None
+                }
+                _ => {
+                    let action = pane.handle_key(key);
+                    self.notice(action)
+                }
+            });
+        }
+        None
+    }
+
+    /// Routes a key to the Local section; `None` if it isn't one of its keys.
+    fn local_key(&mut self, key: KeyEvent) -> Option<Action> {
+        Some(match self.local.handle_key(key) {
+            LocalKey::Unhandled => return None,
+            LocalKey::Done => Action::None,
+            LocalKey::Run(job) => Action::Git(job),
+            LocalKey::Ask(dialog) => {
+                self.dialog = Some(dialog);
+                Action::None
+            }
+            LocalKey::ShowPreview => Action::ShowPreview,
+            LocalKey::Copy(text) => Action::Copy(text),
+            LocalKey::Notice(text) => {
+                self.set_status(StatusKind::Info, text);
+                Action::None
+            }
+        })
+    }
+
+    /// Asks for a `gh` (`:`) or `git` (`!`) command to run.
+    fn open_palette(&mut self, key: char) {
+        self.dialog = Some(if key == ':' {
+            Dialog::input(
+                "Run a gh command",
+                "",
+                "e.g. `pr status`, `repo view cli/cli`, `api user` (output opens in the viewer)",
+                Purpose::GhCommand,
+            )
+        } else {
+            Dialog::input(
+                "Run a git command",
+                "",
+                "e.g. `log --oneline -20`, `blame src/main.rs`, `remote -v`",
+                Purpose::GitCommand,
+            )
+        });
+    }
+
     fn next_filter(&mut self) -> Action {
         match self.section {
+            Section::Local | Section::Releases => Action::None,
             Section::PullRequests => self.set_pr_filter(self.pr_filter.next()),
             Section::Issues => self.set_issue_filter(self.issue_filter.next()),
             Section::Actions => self.set_run_filter(self.run_filter.next()),
-            Section::Releases => Action::None,
             Section::Repos => self.set_repo_filter(self.repo_filter.next()),
         }
     }
 
     fn select_filter(&mut self, index: usize) -> Action {
         match self.section {
+            Section::Local | Section::Releases => Action::None,
             Section::PullRequests => PrFilter::ALL
                 .get(index)
                 .map_or(Action::None, |&f| self.set_pr_filter(f)),
@@ -784,7 +1218,6 @@ impl App {
             Section::Actions => RunFilter::ALL
                 .get(index)
                 .map_or(Action::None, |&f| self.set_run_filter(f)),
-            Section::Releases => Action::None,
             Section::Repos => RepoFilter::ALL
                 .get(index)
                 .map_or(Action::None, |&f| self.set_repo_filter(f)),
@@ -833,6 +1266,7 @@ impl App {
             return;
         }
         match self.section {
+            Section::Local => {}
             Section::PullRequests => self.prs.move_selection(delta),
             Section::Issues => self.issues.move_selection(delta),
             Section::Actions => self.runs.move_selection(delta),
@@ -855,8 +1289,16 @@ mod tests {
         serde_json::from_str(include_str!("../../tests/fixtures/run_list.json")).unwrap()
     }
 
+    /// The dashboard on the Pull requests tab.
+    fn pr_app() -> App {
+        App {
+            section: Section::PullRequests,
+            ..App::default()
+        }
+    }
+
     fn loaded_app() -> App {
-        let mut app = App::default();
+        let mut app = pr_app();
         let request = app.prs.start_loading();
         app.apply(Message::PullRequests {
             request,
@@ -994,7 +1436,7 @@ mod tests {
 
     #[test]
     fn checkout_key_should_do_nothing_without_prs() {
-        let mut app = App::default();
+        let mut app = pr_app();
         assert_eq!(press(&mut app, KeyCode::Char('c')), Action::None);
     }
 
@@ -1047,9 +1489,30 @@ mod tests {
     }
 
     #[test]
-    fn slash_should_search() {
+    fn slash_should_open_search_and_esc_close_it() {
         let mut app = loaded_app();
-        assert_eq!(press(&mut app, KeyCode::Char('/')), Action::Search);
+        press(&mut app, KeyCode::Char('/'));
+        assert!(app.search.open);
+        press(&mut app, KeyCode::Char('q'));
+        assert_eq!(app.search.input.text(), "q");
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.search.open && !app.should_quit);
+    }
+
+    #[test]
+    fn q_in_the_viewer_should_close_only_the_viewer() {
+        let mut app = loaded_app();
+        app.open_viewer("diff");
+        press(&mut app, KeyCode::Char('q'));
+        assert!(app.viewer.is_none() && !app.should_quit);
+    }
+
+    #[test]
+    fn esc_in_the_run_pane_should_return_to_the_runs() {
+        let mut app = actions_app();
+        app.open_run_pane(1003);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.run_pane.is_none() && !app.should_quit);
     }
 
     #[test]
@@ -1095,8 +1558,28 @@ mod tests {
 
     #[test]
     fn h_on_first_section_should_stay() {
-        let mut app = loaded_app();
+        let mut app = App::default();
         assert_eq!(press(&mut app, KeyCode::Char('h')), Action::None);
+        assert_eq!(app.section, Section::Local);
+    }
+
+    #[test]
+    fn the_local_section_should_come_first() {
+        let mut app = loaded_app();
+        press(&mut app, KeyCode::Char('h'));
+        assert_eq!(app.section, Section::Local);
+    }
+
+    #[test]
+    fn a_dialog_should_take_every_key_and_hand_back_the_answer() {
+        let mut app = pr_app();
+        app.dialog = Some(Dialog::confirm("t", "ok?", Purpose::IssueReopen(3)));
+        assert_eq!(press(&mut app, KeyCode::Char('j')), Action::None);
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            Action::Answer(Box::new((Purpose::IssueReopen(3), Answer::Yes)))
+        );
+        assert!(app.dialog.is_none());
     }
 
     #[test]

@@ -11,6 +11,7 @@ pub mod commands;
 mod error;
 pub mod gh;
 mod git;
+mod local;
 mod pager;
 mod time;
 pub mod tui;
