@@ -1,0 +1,6 @@
+{"jobs":[
+  {"name":"fmt","status":"completed","conclusion":"success","startedAt":"2026-12-02T09:00:05Z","completedAt":"2026-12-02T09:00:35Z","url":"https://github.com/example/repo/actions/runs/1002/job/1","databaseId":1,
+   "steps":[{"name":"Set up job","status":"completed","conclusion":"success","number":1,"startedAt":"2026-12-02T09:00:05Z","completedAt":"2026-12-02T09:00:06Z"}]},
+  {"name":"test (ubuntu-latest)","status":"completed","conclusion":"failure","startedAt":"2026-12-02T09:00:05Z","completedAt":"2026-12-02T09:01:28Z","url":"https://github.com/example/repo/actions/runs/1002/job/2","databaseId":2,
+   "steps":[{"name":"Set up job","status":"completed","conclusion":"success","number":1},{"name":"cargo test","status":"completed","conclusion":"failure","number":2},{"name":"Post checkout","status":"completed","conclusion":"skipped","number":3}]}
+]}

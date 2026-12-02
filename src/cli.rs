@@ -3,6 +3,7 @@
 use clap::{Args, Parser, Subcommand};
 
 use crate::gh::pr::{MergeMethod, PrFilter};
+use crate::gh::run::RunFilter;
 
 /// GitHub from your terminal, without memorizing `gh` flags.
 ///
@@ -47,6 +48,12 @@ pub enum Command {
     /// Work with pull requests.
     #[command(subcommand, visible_alias = "prs")]
     Pr(PrCommand),
+    /// Work with GitHub Actions workflow runs.
+    #[command(subcommand, visible_aliases = ["runs", "actions"])]
+    Run(RunCommand),
+    /// Work with GitHub Actions workflows.
+    #[command(subcommand, visible_alias = "wf")]
+    Workflow(WorkflowCommand),
     /// Choose which logged-in GitHub account to use (`gh auth switch`).
     #[command(visible_alias = "switch")]
     Account {
@@ -101,8 +108,89 @@ pub enum PrCommand {
     Merge(MergeArgs),
 }
 
+/// Workflow run commands. Omit the run ID to pick from a list.
+#[derive(Debug, Subcommand)]
+pub enum RunCommand {
+    /// List recent workflow runs.
+    #[command(visible_alias = "ls")]
+    List {
+        /// Which runs to show.
+        #[arg(short, long, value_enum, default_value_t)]
+        filter: RunFilter,
+        /// Only runs for this branch.
+        #[arg(short, long)]
+        branch: Option<String>,
+        /// Only runs of this workflow (name or file name).
+        #[arg(short, long)]
+        workflow: Option<String>,
+        /// Maximum number to show.
+        #[arg(short = 'L', long, default_value_t = 20)]
+        limit: u32,
+    },
+    /// Show a run's jobs, or its logs.
+    View {
+        /// Run ID; pick from a list if omitted.
+        id: Option<u64>,
+        /// Show the full log.
+        #[arg(long, conflicts_with_all = ["failed", "web"])]
+        log: bool,
+        /// Show the log of failed steps only.
+        #[arg(long, conflicts_with = "web")]
+        failed: bool,
+        /// Open in the browser instead.
+        #[arg(short, long)]
+        web: bool,
+    },
+    /// Follow a run live until it finishes.
+    Watch {
+        /// Run ID; pick from runs in progress if omitted.
+        id: Option<u64>,
+    },
+    /// Run a workflow run's jobs again.
+    Rerun {
+        /// Run ID; pick from a list if omitted.
+        id: Option<u64>,
+        /// Rerun only the failed jobs.
+        #[arg(long, conflicts_with = "all")]
+        failed: bool,
+        /// Rerun all jobs.
+        #[arg(long)]
+        all: bool,
+        /// Confirmation and dry-run options.
+        #[command(flatten)]
+        run: RunOptions,
+    },
+    /// Cancel a run in progress.
+    Cancel {
+        /// Run ID; pick from runs in progress if omitted.
+        id: Option<u64>,
+        /// Confirmation and dry-run options.
+        #[command(flatten)]
+        run: RunOptions,
+    },
+}
+
+/// Workflow commands.
+#[derive(Debug, Subcommand)]
+pub enum WorkflowCommand {
+    /// List the repository's workflows.
+    #[command(visible_alias = "ls")]
+    List,
+    /// Start a workflow manually; asks for the workflow, branch and inputs.
+    Run {
+        /// Workflow name or file name; pick from a list if omitted.
+        workflow: Option<String>,
+        /// Branch or tag to run on; pick a branch if omitted.
+        #[arg(short, long = "ref")]
+        git_ref: Option<String>,
+        /// Confirmation and dry-run options.
+        #[command(flatten)]
+        run: RunOptions,
+    },
+}
+
 /// Options shared by commands that run something on GitHub.
-#[derive(Debug, Clone, Copy, Args)]
+#[derive(Debug, Clone, Copy, Default, Args)]
 pub struct RunOptions {
     /// Print the `gh` command instead of running it.
     #[arg(long)]
@@ -191,6 +279,18 @@ mod tests {
     fn update_flag_should_parse_without_a_command() {
         let cli = Cli::try_parse_from(["super-git", "--update"]).unwrap();
         assert!(cli.update && cli.command.is_none());
+    }
+
+    #[test]
+    fn actions_alias_should_reach_run_commands() {
+        let cli = Cli::try_parse_from(["super-git", "actions", "ls", "-f", "failed"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Run(RunCommand::List {
+                filter: RunFilter::Failed,
+                ..
+            }))
+        ));
     }
 
     #[test]

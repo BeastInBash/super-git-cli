@@ -1,4 +1,4 @@
-//! The interactive dashboard.
+//! The interactive dashboard: pull requests and GitHub Actions runs.
 //!
 //! `gh` calls that only fetch data run on background threads and report back
 //! over a channel, so the UI never freezes. Actions that need the terminal
@@ -10,24 +10,29 @@ mod ui;
 use std::io::{self, BufRead, Write};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
 
+use crate::cli::RunOptions;
 use crate::commands;
 use crate::error::{Error, Result};
 use crate::gh::auth::Account;
-use crate::gh::{Gh, Runner, pr};
-use app::{Action, App, Message, StatusKind};
+use crate::gh::run::{self, RunQuery, RunView};
+use crate::gh::{Gh, GhCommand, Runner, pr};
+use app::{Action, App, Message, PrAction, RunAction, Section, StatusKind};
 
-/// How many PRs the dashboard loads per list.
+/// How many PRs or runs the dashboard loads per list.
 const LIST_LIMIT: u32 = 100;
 
 /// How long to wait for input before checking for background results.
 const TICK: Duration = Duration::from_millis(100);
+
+/// How often to reload runs while some are still queued or running.
+const LIVE_REFRESH: Duration = Duration::from_secs(10);
 
 /// Runs the dashboard until the user quits.
 ///
@@ -50,6 +55,7 @@ struct Dashboard<R> {
     app: App,
     tx: Sender<Message>,
     rx: Receiver<Message>,
+    last_runs_load: Instant,
 }
 
 impl<R> Dashboard<R>
@@ -63,12 +69,13 @@ where
             app: App::default(),
             tx,
             rx,
+            last_runs_load: Instant::now(),
         }
     }
 
     fn run(mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         self.load_repo();
-        self.load_pull_requests();
+        self.refresh();
         while !self.app.should_quit {
             terminal.draw(|frame| ui::draw(frame, &mut self.app))?;
             while let Ok(message) = self.rx.try_recv() {
@@ -81,6 +88,10 @@ where
                 let action = self.app.handle_key(key);
                 self.perform(action, terminal)?;
             }
+            if let Some(run_id) = self.app.jobs_to_load() {
+                self.load_jobs(run_id);
+            }
+            self.refresh_live_runs();
         }
         Ok(())
     }
@@ -88,34 +99,31 @@ where
     fn perform(&mut self, action: Action, terminal: &mut DefaultTerminal) -> Result<()> {
         match action {
             Action::None => {}
-            Action::Refresh => self.load_pull_requests(),
-            Action::OpenInBrowser(number) => {
-                let cmd = pr::view(number, true);
-                match self.gh.spawn(&cmd) {
-                    Ok(()) => self.app.set_status(StatusKind::Info, format!("$ {cmd}")),
-                    Err(err) => self.app.set_status(StatusKind::Error, err.to_string()),
-                }
+            Action::Refresh => self.refresh(),
+            Action::SwitchAccount => self.switch_account(terminal)?,
+            Action::Pr(action, number) => self.pr_action(action, number, terminal)?,
+            Action::Run(action, id) => self.run_action(action, id, terminal)?,
+        }
+        Ok(())
+    }
+
+    fn pr_action(
+        &mut self,
+        action: PrAction,
+        number: u64,
+        terminal: &mut DefaultTerminal,
+    ) -> Result<()> {
+        match action {
+            PrAction::Open => self.open_in_browser(&pr::view(number, true)),
+            PrAction::Checkout => {
+                let result = self.run_in_terminal(terminal, &pr::checkout(number))?;
+                self.report(result, format!("Checked out #{number}"));
             }
-            Action::Checkout(number) => {
-                let cmd = pr::checkout(number);
-                let result = suspended(terminal, &format!("$ {cmd}"), Pause::Yes, || {
-                    self.gh.run(&cmd)
-                })?;
-                self.report(
-                    result.map_err(Error::from),
-                    format!("Checked out #{number}"),
-                );
+            PrAction::View => {
+                let result = self.run_in_terminal(terminal, &pr::view(number, false))?;
+                self.report_errors(result);
             }
-            Action::View(number) => {
-                let cmd = pr::view(number, false);
-                let result = suspended(terminal, &format!("$ {cmd}"), Pause::Yes, || {
-                    self.gh.run(&cmd)
-                })?;
-                if let Err(err) = result {
-                    self.app.set_status(StatusKind::Error, err.to_string());
-                }
-            }
-            Action::Merge(number) => {
+            PrAction::Merge => {
                 let title = format!("Merging #{number}");
                 let result = suspended(terminal, &title, Pause::Yes, || {
                     commands::pr::merge_number(&self.gh, number)
@@ -123,51 +131,169 @@ where
                 self.report(result, format!("Merge of #{number} finished"));
                 self.load_pull_requests();
             }
-            Action::SwitchAccount => {
-                let result = suspended(terminal, "Switch GitHub account", Pause::No, || {
-                    commands::account::switch(&self.gh, None)
+        }
+        Ok(())
+    }
+
+    fn run_action(
+        &mut self,
+        action: RunAction,
+        id: u64,
+        terminal: &mut DefaultTerminal,
+    ) -> Result<()> {
+        match action {
+            RunAction::View(RunView::Web) => self.open_in_browser(&run::view(id, RunView::Web)),
+            RunAction::View(view) => {
+                let result = self.run_in_terminal(terminal, &run::view(id, view))?;
+                self.report_errors(result);
+            }
+            RunAction::Watch => {
+                let result = self.run_in_terminal(terminal, &run::watch(id))?;
+                self.report(result, "Run finished successfully".to_owned());
+                self.reload_runs();
+            }
+            RunAction::Rerun(state) => {
+                let result = suspended(terminal, "Rerun workflow run", Pause::Yes, || {
+                    commands::run::rerun_known(&self.gh, id, state)
                 })?;
-                match result {
-                    Ok(account) => {
-                        let text = format!("Using {} on {}", account.login, account.host);
-                        self.app.set_status(StatusKind::Success, text);
-                        self.app.account = Some(account.login);
-                        self.load_repo();
-                        self.load_pull_requests();
-                    }
-                    Err(err) => self.report(Err(err), String::new()),
-                }
+                self.report(result, "Rerun requested".to_owned());
+                self.reload_runs();
+            }
+            RunAction::Cancel => {
+                let result = suspended(terminal, "Cancel workflow run", Pause::Yes, || {
+                    commands::run::cancel(&self.gh, Some(id), RunOptions::default())
+                })?;
+                self.report(result, "Cancellation requested".to_owned());
+                self.reload_runs();
             }
         }
         Ok(())
     }
 
+    fn switch_account(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+        let result = suspended(terminal, "Switch GitHub account", Pause::No, || {
+            commands::account::switch(&self.gh, None)
+        })?;
+        match result {
+            Ok(account) => {
+                let text = format!("Using {} on {}", account.login, account.host);
+                self.app.set_status(StatusKind::Success, text);
+                self.app.account = Some(account.login);
+                self.load_repo();
+                self.load_pull_requests();
+                self.reload_runs();
+            }
+            Err(err) => self.report_errors(Err(err)),
+        }
+        Ok(())
+    }
+
+    /// Runs a `gh` command with the terminal handed over, then waits for Enter.
+    fn run_in_terminal(
+        &self,
+        terminal: &mut DefaultTerminal,
+        cmd: &GhCommand,
+    ) -> Result<Result<()>> {
+        let result = suspended(terminal, &format!("$ {cmd}"), Pause::Yes, || {
+            self.gh.run(cmd)
+        })?;
+        Ok(result.map_err(Error::from))
+    }
+
+    fn open_in_browser(&mut self, cmd: &GhCommand) {
+        match self.gh.spawn(cmd) {
+            Ok(()) => self.app.set_status(StatusKind::Info, format!("$ {cmd}")),
+            Err(err) => self.app.set_status(StatusKind::Error, err.to_string()),
+        }
+    }
+
     fn report(&mut self, result: Result<()>, success: String) {
         match result {
             Ok(()) => self.app.set_status(StatusKind::Success, success),
+            Err(err) => self.report_errors(Err(err)),
+        }
+    }
+
+    fn report_errors(&mut self, result: Result<()>) {
+        match result {
+            Ok(()) => {}
             Err(Error::Cancelled) => self.app.set_status(StatusKind::Info, "Cancelled"),
             Err(err) => self.app.set_status(StatusKind::Error, err.to_string()),
         }
     }
 
+    /// Reloads the visible section.
+    fn refresh(&mut self) {
+        match self.app.section {
+            Section::PullRequests => self.load_pull_requests(),
+            Section::Actions => self.reload_runs(),
+        }
+    }
+
+    /// Reloads runs, and the jobs pane if it is open.
+    fn reload_runs(&mut self) {
+        self.load_runs();
+        if let Some(run_id) = self.app.run_needing_jobs() {
+            self.load_jobs(run_id);
+        }
+    }
+
+    /// Keeps the Actions view live while runs are queued or running.
+    fn refresh_live_runs(&mut self) {
+        let due = self.last_runs_load.elapsed() >= LIVE_REFRESH;
+        if due
+            && self.app.section == Section::Actions
+            && !self.app.runs.loading
+            && self.app.has_active_runs()
+        {
+            self.reload_runs();
+        }
+    }
+
     fn load_repo(&self) {
         let gh = self.gh.clone();
-        let tx = self.tx.clone();
-        thread::spawn(move || {
-            // The receiver only disappears when the dashboard has exited.
-            let _ = tx.send(Message::Repo(gh.repo()));
-        });
+        self.spawn_load(move || Message::Repo(gh.repo()));
     }
 
     fn load_pull_requests(&mut self) {
-        let request = self.app.start_loading();
-        let filter = self.app.filter;
+        let request = self.app.prs.start_loading();
+        let filter = self.app.pr_filter;
         let gh = self.gh.clone();
+        self.spawn_load(move || Message::PullRequests {
+            request,
+            result: gh.pull_requests(filter, LIST_LIMIT),
+        });
+    }
+
+    fn load_runs(&mut self) {
+        self.last_runs_load = Instant::now();
+        let request = self.app.runs.start_loading();
+        let query = RunQuery {
+            filter: self.app.run_filter,
+            limit: LIST_LIMIT,
+            ..RunQuery::default()
+        };
+        let gh = self.gh.clone();
+        self.spawn_load(move || Message::Runs {
+            request,
+            result: gh.runs(&query),
+        });
+    }
+
+    fn load_jobs(&self, run_id: u64) {
+        let gh = self.gh.clone();
+        self.spawn_load(move || Message::Jobs {
+            run_id,
+            result: gh.jobs(run_id),
+        });
+    }
+
+    /// Runs `load` on a background thread and delivers its message.
+    fn spawn_load(&self, load: impl FnOnce() -> Message + Send + 'static) {
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let result = gh.pull_requests(filter, LIST_LIMIT);
             // The receiver only disappears when the dashboard has exited.
-            let _ = tx.send(Message::PullRequests { request, result });
+            let _ = tx.send(load());
         });
     }
 }

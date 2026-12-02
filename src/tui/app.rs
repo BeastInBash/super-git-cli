@@ -4,25 +4,78 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::TableState;
 
 use crate::gh::pr::{PrFilter, PullRequest};
+use crate::gh::run::{Job, RunFilter, RunState, RunView, WorkflowRun};
 use crate::gh::{GhError, Repo};
+
+/// The dashboard's top-level areas.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Section {
+    /// Pull requests.
+    #[default]
+    PullRequests,
+    /// GitHub Actions workflow runs.
+    Actions,
+}
+
+impl Section {
+    /// Every section, in tab order.
+    pub const ALL: [Self; 2] = [Self::PullRequests, Self::Actions];
+
+    /// The tab label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PullRequests => "Pull requests",
+            Self::Actions => "Actions",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::PullRequests => Self::Actions,
+            Self::Actions => Self::PullRequests,
+        }
+    }
+}
+
+/// What to do with a pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrAction {
+    /// Check out its branch.
+    Checkout,
+    /// Show it with `gh pr view` in the terminal.
+    View,
+    /// Open it in the browser.
+    Open,
+    /// Start the interactive merge flow.
+    Merge,
+}
+
+/// What to do with a workflow run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunAction {
+    /// Show it (summary, logs or browser).
+    View(RunView),
+    /// Follow it live.
+    Watch,
+    /// Rerun it; carries its state to decide what to offer.
+    Rerun(RunState),
+    /// Cancel it.
+    Cancel,
+}
 
 /// Something the event loop must do in response to a key press.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     /// Nothing beyond the state change already made.
     None,
-    /// Reload the pull request list.
+    /// Reload the current section's list.
     Refresh,
-    /// Check out the PR's branch.
-    Checkout(u64),
-    /// Show the PR with `gh pr view` in the terminal.
-    View(u64),
-    /// Open the PR in the browser.
-    OpenInBrowser(u64),
-    /// Start the interactive merge flow.
-    Merge(u64),
     /// Choose another GitHub account.
     SwitchAccount,
+    /// Act on the pull request with this number.
+    Pr(PrAction, u64),
+    /// Act on the workflow run with this id.
+    Run(RunAction, u64),
 }
 
 /// Results delivered by background workers.
@@ -32,10 +85,24 @@ pub enum Message {
     Repo(Result<Repo, GhError>),
     /// A PR list finished loading.
     PullRequests {
-        /// Matches [`App::start_loading`]'s return value; stale results are dropped.
+        /// The id from [`ListView::start_loading`]; stale results are dropped.
         request: u64,
         /// The loaded PRs or the failure.
         result: Result<Vec<PullRequest>, GhError>,
+    },
+    /// A run list finished loading.
+    Runs {
+        /// The id from [`ListView::start_loading`]; stale results are dropped.
+        request: u64,
+        /// The loaded runs or the failure.
+        result: Result<Vec<WorkflowRun>, GhError>,
+    },
+    /// A run's jobs finished loading.
+    Jobs {
+        /// The run the jobs belong to.
+        run_id: u64,
+        /// The loaded jobs or the failure.
+        result: Result<Vec<Job>, GhError>,
     },
 }
 
@@ -69,36 +136,36 @@ pub enum Overlay {
     Help,
 }
 
-/// All dashboard state.
-#[derive(Debug, Default)]
-pub struct App {
-    /// The login of the GitHub account in use.
-    pub account: Option<String>,
-    /// `OWNER/REPO`, once known.
-    pub repo: Option<String>,
-    /// The active PR filter.
-    pub filter: PrFilter,
-    /// The PRs for the active filter.
-    pub prs: Vec<PullRequest>,
+/// A loadable, selectable list shown as a table.
+#[derive(Debug)]
+pub struct ListView<T> {
+    /// The loaded items.
+    pub items: Vec<T>,
     /// The table's selection and scroll position.
     pub table: TableState,
-    /// Whether the detail pane is open.
-    pub show_detail: bool,
-    /// Which overlay, if any, covers the dashboard.
-    pub overlay: Overlay,
     /// Whether a load is in flight.
     pub loading: bool,
-    /// The latest status-bar message.
-    pub status: Option<Status>,
-    /// Set when the user asks to quit.
-    pub should_quit: bool,
+    /// Whether a load has ever finished.
+    pub loaded: bool,
     request: u64,
 }
 
-impl App {
-    /// The currently selected pull request.
-    pub fn selected(&self) -> Option<&PullRequest> {
-        self.table.selected().and_then(|i| self.prs.get(i))
+impl<T> Default for ListView<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            table: TableState::default(),
+            loading: false,
+            loaded: false,
+            request: 0,
+        }
+    }
+}
+
+impl<T> ListView<T> {
+    /// The selected item.
+    pub fn selected(&self) -> Option<&T> {
+        self.table.selected().and_then(|i| self.items.get(i))
     }
 
     /// Marks a new load as started and returns its request id.
@@ -106,6 +173,133 @@ impl App {
         self.request += 1;
         self.loading = true;
         self.request
+    }
+
+    /// Applies a finished load unless a newer one has started. Keeps the
+    /// same item (by `key`) selected when it is still present.
+    fn finish<K: PartialEq>(
+        &mut self,
+        request: u64,
+        result: Result<Vec<T>, GhError>,
+        key: impl Fn(&T) -> K,
+    ) -> Option<GhError> {
+        if request != self.request {
+            return None;
+        }
+        self.loading = false;
+        self.loaded = true;
+        match result {
+            Ok(items) => {
+                let previous = self.selected().map(&key);
+                self.items = items;
+                let index = previous
+                    .and_then(|k| self.items.iter().position(|item| key(item) == k))
+                    .unwrap_or(0);
+                self.select_index(index);
+                None
+            }
+            Err(err) => Some(err),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.items.clear();
+        self.table.select(None);
+        self.loaded = false;
+    }
+
+    fn select_index(&mut self, index: usize) {
+        let index = (!self.items.is_empty()).then(|| index.min(self.items.len() - 1));
+        self.table.select(index);
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        if self.items.is_empty() {
+            return;
+        }
+        let current = self.table.selected().unwrap_or(0);
+        self.select_index(current.saturating_add_signed(delta));
+    }
+}
+
+/// The jobs shown in the Actions detail pane.
+#[derive(Debug)]
+pub struct JobsView {
+    /// The run they belong to.
+    pub run_id: u64,
+    /// `None` while loading, then the jobs or an error message.
+    pub jobs: Option<Result<Vec<Job>, String>>,
+}
+
+/// All dashboard state.
+#[derive(Debug, Default)]
+pub struct App {
+    /// The login of the GitHub account in use.
+    pub account: Option<String>,
+    /// `OWNER/REPO`, once known.
+    pub repo: Option<String>,
+    /// The visible section.
+    pub section: Section,
+    /// The active PR filter.
+    pub pr_filter: PrFilter,
+    /// Pull requests for the active filter.
+    pub prs: ListView<PullRequest>,
+    /// The active run filter.
+    pub run_filter: RunFilter,
+    /// Workflow runs for the active filter.
+    pub runs: ListView<WorkflowRun>,
+    /// Jobs of the selected run, when the detail pane shows them.
+    pub jobs: Option<JobsView>,
+    /// Whether the detail pane is open.
+    pub show_detail: bool,
+    /// Which overlay, if any, covers the dashboard.
+    pub overlay: Overlay,
+    /// The latest status-bar message.
+    pub status: Option<Status>,
+    /// Set when the user asks to quit.
+    pub should_quit: bool,
+}
+
+impl App {
+    /// The selected pull request.
+    pub fn selected_pr(&self) -> Option<&PullRequest> {
+        self.prs.selected()
+    }
+
+    /// The selected workflow run.
+    pub fn selected_run(&self) -> Option<&WorkflowRun> {
+        self.runs.selected()
+    }
+
+    /// Whether the visible section is loading.
+    pub fn loading(&self) -> bool {
+        match self.section {
+            Section::PullRequests => self.prs.loading,
+            Section::Actions => self.runs.loading,
+        }
+    }
+
+    /// Whether any listed run is still queued or running.
+    pub fn has_active_runs(&self) -> bool {
+        self.runs.items.iter().any(|run| run.state().is_active())
+    }
+
+    /// The run whose jobs the detail pane should show, if it is open.
+    pub fn run_needing_jobs(&self) -> Option<u64> {
+        (self.section == Section::Actions && self.show_detail)
+            .then(|| self.selected_run().map(|run| run.database_id))
+            .flatten()
+    }
+
+    /// Returns the run whose jobs must be fetched because the selection
+    /// changed, marking them as loading. Returns `None` if they are current.
+    pub fn jobs_to_load(&mut self) -> Option<u64> {
+        let run_id = self.run_needing_jobs()?;
+        if self.jobs.as_ref().is_some_and(|jobs| jobs.run_id == run_id) {
+            return None;
+        }
+        self.jobs = Some(JobsView { run_id, jobs: None });
+        Some(run_id)
     }
 
     /// Sets the status-bar message.
@@ -118,17 +312,27 @@ impl App {
 
     /// Applies a result from a background worker.
     pub fn apply(&mut self, message: Message) {
-        match message {
-            Message::Repo(Ok(repo)) => self.repo = Some(repo.full_name),
-            Message::Repo(Err(err)) => self.set_status(StatusKind::Error, err.to_string()),
-            Message::PullRequests { request, .. } if request != self.request => {}
-            Message::PullRequests { result, .. } => {
-                self.loading = false;
-                match result {
-                    Ok(prs) => self.replace_prs(prs),
-                    Err(err) => self.set_status(StatusKind::Error, err.to_string()),
-                }
+        let error = match message {
+            Message::Repo(Ok(repo)) => {
+                self.repo = Some(repo.full_name);
+                None
             }
+            Message::Repo(Err(err)) => Some(err),
+            Message::PullRequests { request, result } => {
+                self.prs.finish(request, result, |pr| pr.number)
+            }
+            Message::Runs { request, result } => {
+                self.runs.finish(request, result, |run| run.database_id)
+            }
+            Message::Jobs { run_id, result } => {
+                if let Some(view) = self.jobs.as_mut().filter(|v| v.run_id == run_id) {
+                    view.jobs = Some(result.map_err(|err| err.to_string()));
+                }
+                None
+            }
+        };
+        if let Some(err) = error {
+            self.set_status(StatusKind::Error, err.to_string());
         }
     }
 
@@ -143,67 +347,117 @@ impl App {
             self.overlay = Overlay::None;
             return Action::None;
         }
-        let selected = self.selected().map(|pr| pr.number);
         match key.code {
             KeyCode::Esc if self.show_detail => self.show_detail = false,
             KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
             KeyCode::Char('?') => self.overlay = Overlay::Help,
             KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
             KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
-            KeyCode::Home | KeyCode::Char('g') => self.select_index(0),
-            KeyCode::End | KeyCode::Char('G') => {
-                self.select_index(self.prs.len().saturating_sub(1));
-            }
+            KeyCode::Home | KeyCode::Char('g') => self.move_selection(isize::MIN),
+            KeyCode::End | KeyCode::Char('G') => self.move_selection(isize::MAX),
             KeyCode::Enter => self.show_detail = !self.show_detail,
-            KeyCode::Tab => return self.set_filter(self.filter.next()),
-            KeyCode::Char(c @ '1'..='9') => {
-                let index = usize::from(c as u8 - b'1');
-                if let Some(&filter) = PrFilter::ALL.get(index) {
-                    return self.set_filter(filter);
-                }
+            KeyCode::Left | KeyCode::Right | KeyCode::BackTab => {
+                return self.set_section(self.section.next());
             }
+            KeyCode::Tab => return self.next_filter(),
+            KeyCode::Char(c @ '1'..='9') => return self.select_filter(usize::from(c as u8 - b'1')),
             KeyCode::Char('r') => return Action::Refresh,
             KeyCode::Char('a') => return Action::SwitchAccount,
-            KeyCode::Char('c') => return selected.map_or(Action::None, Action::Checkout),
-            KeyCode::Char('v') => return selected.map_or(Action::None, Action::View),
-            KeyCode::Char('o') => return selected.map_or(Action::None, Action::OpenInBrowser),
-            KeyCode::Char('m') => return selected.map_or(Action::None, Action::Merge),
+            KeyCode::Char(c) => {
+                return match self.section {
+                    Section::PullRequests => self.pr_key(c),
+                    Section::Actions => self.run_key(c),
+                };
+            }
             _ => {}
         }
         Action::None
     }
 
-    fn set_filter(&mut self, filter: PrFilter) -> Action {
-        if filter == self.filter {
+    fn pr_key(&self, key: char) -> Action {
+        let action = match key {
+            'c' => PrAction::Checkout,
+            'v' => PrAction::View,
+            'o' => PrAction::Open,
+            'm' => PrAction::Merge,
+            _ => return Action::None,
+        };
+        self.selected_pr()
+            .map_or(Action::None, |pr| Action::Pr(action, pr.number))
+    }
+
+    fn run_key(&self, key: char) -> Action {
+        let Some(run) = self.selected_run() else {
+            return Action::None;
+        };
+        let state = run.state();
+        let action = match key {
+            'v' => RunAction::View(RunView::Summary),
+            'l' if state == RunState::Failure => RunAction::View(RunView::FailedLogs),
+            'l' => RunAction::View(RunView::FullLogs),
+            'o' => RunAction::View(RunView::Web),
+            'w' => RunAction::Watch,
+            'e' => RunAction::Rerun(state),
+            'x' if state.is_active() => RunAction::Cancel,
+            _ => return Action::None,
+        };
+        Action::Run(action, run.database_id)
+    }
+
+    fn set_section(&mut self, section: Section) -> Action {
+        self.section = section;
+        let list_loaded = match section {
+            Section::PullRequests => self.prs.loaded || self.prs.loading,
+            Section::Actions => self.runs.loaded || self.runs.loading,
+        };
+        if list_loaded {
+            Action::None
+        } else {
+            Action::Refresh
+        }
+    }
+
+    fn next_filter(&mut self) -> Action {
+        match self.section {
+            Section::PullRequests => self.set_pr_filter(self.pr_filter.next()),
+            Section::Actions => self.set_run_filter(self.run_filter.next()),
+        }
+    }
+
+    fn select_filter(&mut self, index: usize) -> Action {
+        match self.section {
+            Section::PullRequests => PrFilter::ALL
+                .get(index)
+                .map_or(Action::None, |&f| self.set_pr_filter(f)),
+            Section::Actions => RunFilter::ALL
+                .get(index)
+                .map_or(Action::None, |&f| self.set_run_filter(f)),
+        }
+    }
+
+    fn set_pr_filter(&mut self, filter: PrFilter) -> Action {
+        if filter == self.pr_filter {
             return Action::None;
         }
-        self.filter = filter;
+        self.pr_filter = filter;
         self.prs.clear();
-        self.table.select(None);
         Action::Refresh
     }
 
-    /// Replaces the list, keeping the same PR selected when it still exists.
-    fn replace_prs(&mut self, prs: Vec<PullRequest>) {
-        let previous = self.selected().map(|pr| pr.number);
-        self.prs = prs;
-        let index = previous
-            .and_then(|n| self.prs.iter().position(|pr| pr.number == n))
-            .unwrap_or(0);
-        self.select_index(index);
-    }
-
-    fn select_index(&mut self, index: usize) {
-        let index = (!self.prs.is_empty()).then(|| index.min(self.prs.len() - 1));
-        self.table.select(index);
+    fn set_run_filter(&mut self, filter: RunFilter) -> Action {
+        if filter == self.run_filter {
+            return Action::None;
+        }
+        self.run_filter = filter;
+        self.runs.clear();
+        Action::Refresh
     }
 
     fn move_selection(&mut self, delta: isize) {
-        if self.prs.is_empty() {
-            return;
+        match self.section {
+            Section::PullRequests => self.prs.move_selection(delta),
+            Section::Actions => self.runs.move_selection(delta),
         }
-        let current = self.table.selected().unwrap_or(0);
-        self.select_index(current.saturating_add_signed(delta));
     }
 }
 
@@ -216,12 +470,27 @@ mod tests {
         serde_json::from_str(include_str!("../../tests/fixtures/pr_list.json")).unwrap()
     }
 
+    fn runs() -> Vec<WorkflowRun> {
+        serde_json::from_str(include_str!("../../tests/fixtures/run_list.json")).unwrap()
+    }
+
     fn loaded_app() -> App {
         let mut app = App::default();
-        let request = app.start_loading();
+        let request = app.prs.start_loading();
         app.apply(Message::PullRequests {
             request,
             result: Ok(prs()),
+        });
+        app
+    }
+
+    fn actions_app() -> App {
+        let mut app = loaded_app();
+        app.section = Section::Actions;
+        let request = app.runs.start_loading();
+        app.apply(Message::Runs {
+            request,
+            result: Ok(runs()),
         });
         app
     }
@@ -232,19 +501,19 @@ mod tests {
 
     #[test]
     fn loading_should_select_first_pr() {
-        assert_eq!(loaded_app().selected().map(|pr| pr.number), Some(42));
+        assert_eq!(loaded_app().selected_pr().map(|pr| pr.number), Some(42));
     }
 
     #[test]
     fn stale_results_should_be_ignored() {
         let mut app = App::default();
-        let stale = app.start_loading();
-        app.start_loading();
+        let stale = app.prs.start_loading();
+        app.prs.start_loading();
         app.apply(Message::PullRequests {
             request: stale,
             result: Ok(prs()),
         });
-        assert!(app.prs.is_empty());
+        assert!(app.prs.items.is_empty());
     }
 
     #[test]
@@ -252,21 +521,31 @@ mod tests {
         let mut app = loaded_app();
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Down);
-        assert_eq!(app.selected().map(|pr| pr.number), Some(41));
+        assert_eq!(app.selected_pr().map(|pr| pr.number), Some(41));
     }
 
     #[test]
     fn moving_up_from_the_top_should_stay_on_first_pr() {
         let mut app = loaded_app();
         press(&mut app, KeyCode::Up);
-        assert_eq!(app.table.selected(), Some(0));
+        assert_eq!(app.prs.table.selected(), Some(0));
+    }
+
+    #[test]
+    fn end_key_should_select_last_item() {
+        let mut app = actions_app();
+        press(&mut app, KeyCode::End);
+        assert_eq!(app.selected_run().map(|r| r.database_id), Some(1001));
     }
 
     #[test]
     fn checkout_key_should_target_selected_pr() {
         let mut app = loaded_app();
         press(&mut app, KeyCode::Char('j'));
-        assert_eq!(press(&mut app, KeyCode::Char('c')), Action::Checkout(41));
+        assert_eq!(
+            press(&mut app, KeyCode::Char('c')),
+            Action::Pr(PrAction::Checkout, 41)
+        );
     }
 
     #[test]
@@ -279,7 +558,7 @@ mod tests {
     fn tab_should_switch_filter_and_refresh() {
         let mut app = loaded_app();
         assert_eq!(press(&mut app, KeyCode::Tab), Action::Refresh);
-        assert_eq!(app.filter, PrFilter::Mine);
+        assert_eq!(app.pr_filter, PrFilter::Mine);
     }
 
     #[test]
@@ -306,13 +585,95 @@ mod tests {
     fn refresh_should_keep_the_selected_pr() {
         let mut app = loaded_app();
         press(&mut app, KeyCode::Down);
-        let request = app.start_loading();
+        let request = app.prs.start_loading();
         let mut reordered = prs();
         reordered.reverse();
         app.apply(Message::PullRequests {
             request,
             result: Ok(reordered),
         });
-        assert_eq!(app.selected().map(|pr| pr.number), Some(41));
+        assert_eq!(app.selected_pr().map(|pr| pr.number), Some(41));
+    }
+
+    #[test]
+    fn switching_to_unloaded_actions_should_refresh() {
+        let mut app = loaded_app();
+        assert_eq!(press(&mut app, KeyCode::Right), Action::Refresh);
+    }
+
+    #[test]
+    fn switching_back_to_loaded_section_should_not_refresh() {
+        let mut app = actions_app();
+        assert_eq!(press(&mut app, KeyCode::Left), Action::None);
+    }
+
+    #[test]
+    fn l_key_should_show_failed_logs_for_failed_run() {
+        let mut app = actions_app();
+        press(&mut app, KeyCode::Down);
+        assert_eq!(
+            press(&mut app, KeyCode::Char('l')),
+            Action::Run(RunAction::View(RunView::FailedLogs), 1002)
+        );
+    }
+
+    #[test]
+    fn cancel_key_should_ignore_finished_runs() {
+        let mut app = actions_app();
+        press(&mut app, KeyCode::Down);
+        assert_eq!(press(&mut app, KeyCode::Char('x')), Action::None);
+    }
+
+    #[test]
+    fn cancel_key_should_target_running_run() {
+        let mut app = actions_app();
+        assert_eq!(
+            press(&mut app, KeyCode::Char('x')),
+            Action::Run(RunAction::Cancel, 1003)
+        );
+    }
+
+    #[test]
+    fn rerun_key_should_carry_run_state() {
+        let mut app = actions_app();
+        press(&mut app, KeyCode::Down);
+        assert_eq!(
+            press(&mut app, KeyCode::Char('e')),
+            Action::Run(RunAction::Rerun(RunState::Failure), 1002)
+        );
+    }
+
+    #[test]
+    fn has_active_runs_should_see_running_run() {
+        assert!(actions_app().has_active_runs());
+    }
+
+    #[test]
+    fn opening_detail_should_request_jobs_once() {
+        let mut app = actions_app();
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.jobs_to_load(), Some(1003));
+        assert_eq!(app.jobs_to_load(), None);
+    }
+
+    #[test]
+    fn moving_selection_should_request_new_jobs() {
+        let mut app = actions_app();
+        press(&mut app, KeyCode::Enter);
+        app.jobs_to_load();
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.jobs_to_load(), Some(1002));
+    }
+
+    #[test]
+    fn jobs_for_another_run_should_be_ignored() {
+        let mut app = actions_app();
+        press(&mut app, KeyCode::Enter);
+        app.jobs_to_load();
+        app.apply(Message::Jobs {
+            run_id: 999,
+            result: Ok(Vec::new()),
+        });
+        assert!(app.jobs.as_ref().is_some_and(|v| v.jobs.is_none()));
     }
 }

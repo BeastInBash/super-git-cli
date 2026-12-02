@@ -10,13 +10,15 @@ pub mod cli;
 pub mod commands;
 mod error;
 pub mod gh;
+mod time;
 pub mod tui;
 
 pub use error::{Error, Result};
 
 use std::io::IsTerminal;
 
-use cli::{Cli, Command, PrCommand};
+use cli::{Cli, Command, PrCommand, RunCommand, WorkflowCommand};
+use gh::run::{RunQuery, RunView};
 use gh::{Gh, SystemRunner};
 
 /// Runs the command described by `cli`.
@@ -44,6 +46,21 @@ pub fn run(cli: Cli) -> Result<()> {
             let account = commands::account::choose_at_startup(&gh, account, is_interactive())?;
             tui::run(&gh, account)
         }
+        Some(Command::Run(command)) => {
+            commands::account::choose_at_startup(&gh, account, is_interactive())?;
+            run_command(&gh, command)
+        }
+        Some(Command::Workflow(command)) => {
+            commands::account::choose_at_startup(&gh, account, is_interactive())?;
+            match command {
+                WorkflowCommand::List => commands::workflow::list(&gh),
+                WorkflowCommand::Run {
+                    workflow,
+                    git_ref,
+                    run,
+                } => commands::workflow::run(&gh, workflow.as_deref(), git_ref, run),
+            }
+        }
         Some(Command::Pr(command)) => {
             commands::account::choose_at_startup(&gh, account, is_interactive())?;
             match command {
@@ -54,6 +71,50 @@ pub fn run(cli: Cli) -> Result<()> {
                 PrCommand::Merge(args) => commands::pr::merge(&gh, &args),
             }
         }
+    }
+}
+
+fn run_command(gh: &Gh, command: RunCommand) -> Result<()> {
+    match command {
+        RunCommand::List {
+            filter,
+            branch,
+            workflow,
+            limit,
+        } => commands::run::list(
+            gh,
+            &RunQuery {
+                filter,
+                branch,
+                workflow,
+                limit,
+            },
+        ),
+        RunCommand::View {
+            id,
+            log,
+            failed,
+            web,
+        } => {
+            let view = match (log, failed, web) {
+                (true, _, _) => RunView::FullLogs,
+                (_, true, _) => RunView::FailedLogs,
+                (_, _, true) => RunView::Web,
+                _ => RunView::Summary,
+            };
+            commands::run::view(gh, id, view)
+        }
+        RunCommand::Watch { id } => commands::run::watch(gh, id),
+        RunCommand::Rerun {
+            id,
+            failed,
+            all,
+            run,
+        } => {
+            let failed_only = (failed || all).then_some(failed);
+            commands::run::rerun(gh, id, failed_only, run)
+        }
+        RunCommand::Cancel { id, run } => commands::run::cancel(gh, id, run),
     }
 }
 

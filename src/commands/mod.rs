@@ -3,9 +3,11 @@
 pub mod account;
 pub mod doctor;
 pub mod pr;
+pub mod run;
 pub mod update;
+pub mod workflow;
 
-use inquire::Confirm;
+use inquire::{Confirm, Select};
 
 use crate::cli::RunOptions;
 use crate::error::Result;
@@ -24,4 +26,45 @@ fn confirm_and_run<R: Runner>(gh: &Gh<R>, cmd: &GhCommand, opts: RunOptions) -> 
         return Ok(());
     }
     Ok(gh.run(cmd)?)
+}
+
+/// Offers the repository's branches, default branch first.
+fn pick_branch<R: Runner>(gh: &Gh<R>, message: &str) -> Result<String> {
+    let default = gh.repo()?.default_branch;
+    let mut branches = gh.branches()?;
+    branches.retain(|b| *b != default);
+    branches.insert(0, default);
+    Ok(Select::new(message, branches).prompt()?)
+}
+
+/// Shortens `s` to at most `max` characters, marking the cut with `…`.
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_owned()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn truncate_should_keep_short_strings() {
+        assert_eq!(truncate("short", 10), "short");
+    }
+
+    #[test]
+    fn truncate_should_cut_long_strings_to_max_chars() {
+        assert_eq!(truncate("abcdefghij", 5), "abcd…");
+    }
+
+    #[test]
+    fn truncate_should_count_characters_not_bytes() {
+        assert_eq!(truncate("ééééé", 5), "ééééé");
+    }
 }

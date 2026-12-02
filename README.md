@@ -45,6 +45,20 @@ super-git pr view [N] --web  # show a PR in the terminal or browser
 super-git pr merge           # pick a PR, a merge method and branch cleanup
 ```
 
+GitHub Actions:
+
+```sh
+super-git run list -f failed   # recent runs (-f recent | failed | running, -b BRANCH, -w WORKFLOW)
+super-git run view [ID] --failed   # jobs and steps, or the failed steps' logs (--log, --web)
+super-git run watch            # pick a running workflow and follow it live
+super-git run rerun            # rerun a run; asks whether to rerun only the failed jobs
+super-git run cancel           # cancel a run in progress
+super-git workflow run         # start a workflow: pick it, pick a branch, fill in its inputs
+super-git workflow list
+```
+
+(`run` is also available as `actions` or `runs`, and `workflow` as `wf`.)
+
 Anything you pass as a flag is not asked for, so the same commands work in scripts:
 
 ```sh
@@ -75,18 +89,30 @@ lists every account.
 
 ### Dashboard keys
 
-| Key | Action |
+The dashboard has two sections, **Pull requests** and **Actions**; switch with `←`/`→`.
+While runs are queued or in progress, the Actions list refreshes itself every 10 seconds.
+
+| Key | Everywhere |
 | --- | --- |
+| `←` / `→` | Switch section |
 | `j`/`k`, `↓`/`↑`, `g`/`G` | Move |
-| `Enter` | Toggle the details pane |
-| `Tab`, `1`–`3` | Open / Mine / Needs my review |
-| `c` | Check out the branch |
-| `v` / `o` | View in the terminal / open in the browser |
-| `m` | Merge (asks for method and confirmation) |
-| `a` | Switch GitHub account |
+| `Enter` | Toggle the details pane (PR description, or a run's jobs and failed steps) |
+| `Tab`, `1`–`3` | Switch list: Open / Mine / Needs my review, or Recent / Failed / Running |
 | `r` | Refresh |
+| `a` | Switch GitHub account |
 | `?` | Help |
 | `q`, `Esc` | Quit |
+
+| Key | Pull requests | Actions |
+| --- | --- | --- |
+| `c` | Check out the branch | |
+| `m` | Merge (asks for method) | |
+| `v` | View in the terminal | View jobs and steps |
+| `l` | | Logs (only the failed steps, if it failed) |
+| `w` | | Watch live |
+| `e` | | Rerun (asks: failed jobs only, or all) |
+| `x` | | Cancel (while running) |
+| `o` | Open in the browser | Open in the browser |
 
 ## Development
 

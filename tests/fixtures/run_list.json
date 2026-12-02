@@ -1,0 +1,5 @@
+[
+  {"attempt":1,"conclusion":"","createdAt":"2026-12-02T10:00:00Z","databaseId":1003,"displayTitle":"Add issues tab","event":"pull_request","headBranch":"feat/issues","number":12,"status":"in_progress","url":"https://github.com/example/repo/actions/runs/1003","workflowName":"CI"},
+  {"attempt":1,"conclusion":"failure","createdAt":"2026-12-02T09:00:00Z","databaseId":1002,"displayTitle":"Fix flaky test","event":"push","headBranch":"main","number":11,"status":"completed","url":"https://github.com/example/repo/actions/runs/1002","workflowName":"CI"},
+  {"attempt":2,"conclusion":"success","createdAt":"2026-12-01T09:00:00Z","databaseId":1001,"displayTitle":"Release v0.1.0","event":"workflow_dispatch","headBranch":"main","number":3,"status":"completed","url":"https://github.com/example/repo/actions/runs/1001","workflowName":"Release"}
+]

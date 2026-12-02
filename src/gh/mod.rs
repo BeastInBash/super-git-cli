@@ -8,6 +8,7 @@ pub mod auth;
 mod command;
 mod error;
 pub mod pr;
+pub mod run;
 mod runner;
 
 use serde::Deserialize;
@@ -19,6 +20,7 @@ pub use runner::{Runner, SystemRunner};
 
 use auth::Account;
 use pr::{PrFilter, PullRequest};
+use run::{Job, RunQuery, Workflow, WorkflowRun};
 
 /// The repository `gh` resolved for the current directory (or `--repo`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -102,6 +104,35 @@ impl<R: Runner> Gh<R> {
     /// Fails if `gh` fails or returns unexpected JSON.
     pub fn pull_requests(&self, filter: PrFilter, limit: u32) -> Result<Vec<PullRequest>, GhError> {
         self.json(&pr::list(filter, limit))
+    }
+
+    /// Lists workflow runs matching `query`.
+    ///
+    /// # Errors
+    /// Fails if `gh` fails or returns unexpected JSON.
+    pub fn runs(&self, query: &RunQuery) -> Result<Vec<WorkflowRun>, GhError> {
+        self.json(&run::list(query))
+    }
+
+    /// Lists the jobs of a run, with their steps.
+    ///
+    /// # Errors
+    /// Fails if `gh` fails or returns unexpected JSON.
+    pub fn jobs(&self, run_id: u64) -> Result<Vec<Job>, GhError> {
+        let cmd = run::jobs(run_id);
+        let out = self.runner.capture(&cmd)?;
+        run::parse_jobs(&out).map_err(|source| GhError::Parse {
+            command: cmd.summary(),
+            source,
+        })
+    }
+
+    /// Lists the repository's active workflows.
+    ///
+    /// # Errors
+    /// Fails if `gh` fails or returns unexpected JSON.
+    pub fn workflows(&self) -> Result<Vec<Workflow>, GhError> {
+        self.json(&run::workflows())
     }
 
     /// Runs `cmd` and returns its stdout, for commands without a typed wrapper.

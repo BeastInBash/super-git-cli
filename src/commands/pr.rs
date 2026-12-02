@@ -2,7 +2,7 @@
 
 use inquire::{Confirm, Select, Text};
 
-use super::confirm_and_run;
+use super::{confirm_and_run, pick_branch, truncate};
 use crate::cli::{MergeArgs, NewArgs, RunOptions};
 use crate::error::{Error, Result};
 use crate::gh::pr::{self, MergeMethod, NewPullRequest, PrFilter, PullRequest};
@@ -43,7 +43,8 @@ pub fn new<R: Runner>(gh: &Gh<R>, args: NewArgs) -> Result<()> {
     let prompt = !args.no_prompt;
     let base = match args.base {
         Some(base) => base,
-        None => pick_base_branch(gh, prompt)?,
+        None if prompt => pick_branch(gh, "Merge into:")?,
+        None => gh.repo()?.default_branch,
     };
     let title = match args.title {
         Some(title) => title,
@@ -132,10 +133,7 @@ pub fn merge_number<R: Runner>(gh: &Gh<R>, number: u64) -> Result<()> {
         method: None,
         delete_branch: false,
         keep_branch: false,
-        run: RunOptions {
-            dry_run: false,
-            yes: false,
-        },
+        run: RunOptions::default(),
     };
     merge(gh, &args)
 }
@@ -151,51 +149,7 @@ fn resolve_number<R: Runner>(gh: &Gh<R>, number: Option<u64>, message: &str) -> 
 fn pick_pull_request<R: Runner>(gh: &Gh<R>, message: &str) -> Result<PullRequest> {
     let prs = gh.pull_requests(PrFilter::Open, PICKER_LIMIT)?;
     if prs.is_empty() {
-        return Err(Error::NoPullRequests);
+        return Err(Error::NothingToPick("open pull requests"));
     }
     Ok(Select::new(message, prs).with_page_size(15).prompt()?)
-}
-
-/// Offers the repository's branches, default branch first.
-fn pick_base_branch<R: Runner>(gh: &Gh<R>, prompt: bool) -> Result<String> {
-    let default = gh.repo()?.default_branch;
-    if !prompt {
-        return Ok(default);
-    }
-    let mut branches = gh.branches()?;
-    branches.retain(|b| *b != default);
-    branches.insert(0, default);
-    Ok(Select::new("Merge into:", branches).prompt()?)
-}
-
-/// Shortens `s` to at most `max` characters, marking the cut with `…`.
-fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_owned()
-    } else {
-        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use pretty_assertions::assert_eq;
-
-    #[test]
-    fn truncate_should_keep_short_strings() {
-        assert_eq!(truncate("short", 10), "short");
-    }
-
-    #[test]
-    fn truncate_should_cut_long_strings_to_max_chars() {
-        assert_eq!(truncate("abcdefghij", 5), "abcd…");
-    }
-
-    #[test]
-    fn truncate_should_count_characters_not_bytes() {
-        assert_eq!(truncate("ééééé", 5), "ééééé");
-    }
 }

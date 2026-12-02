@@ -44,9 +44,18 @@ pub enum Error {
     #[error("the update failed; see cargo's output above (your current version is unchanged)")]
     UpdateFailed,
 
-    /// There were no pull requests to choose from.
-    #[error("no open pull requests found")]
-    NoPullRequests,
+    /// A workflow name matched none of the repository's workflows.
+    #[error("no active workflow named `{name}` (available: {available})")]
+    UnknownWorkflow {
+        /// The requested name.
+        name: String,
+        /// Comma-separated names of the active workflows.
+        available: String,
+    },
+
+    /// A picker had nothing to offer, e.g. no open pull requests.
+    #[error("no {0} found")]
+    NothingToPick(&'static str),
 
     /// The terminal could not be set up or drawn to.
     #[error("terminal error")]

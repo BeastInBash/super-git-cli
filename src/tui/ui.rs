@@ -1,5 +1,5 @@
 //! Rendering. Reads [`App`] and draws it; never changes anything except the
-//! table's scroll offset.
+//! tables' scroll offsets.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
@@ -7,26 +7,40 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, Wrap};
 
-use super::app::{App, Overlay, StatusKind};
+use super::app::{App, JobsView, Overlay, Section, StatusKind};
 use crate::gh::pr::{PrFilter, PullRequest};
+use crate::gh::run::{Job, RunFilter, RunState, WorkflowRun};
+use crate::time;
 
 const ACCENT: Color = Color::Cyan;
 
-/// Keys shown in the help overlay, as `(key, description)`.
-const KEYS: &[(&str, &str)] = &[
-    ("j / ↓", "Next pull request"),
-    ("k / ↑", "Previous pull request"),
+/// Keys that work everywhere, as `(key, description)`.
+const COMMON_KEYS: &[(&str, &str)] = &[
+    ("← / →", "Switch section: pull requests / actions"),
+    ("j / ↓, k / ↑", "Move down / up"),
     ("g / G", "First / last"),
     ("Enter", "Toggle details"),
-    ("Tab, 1-3", "Switch list: open / mine / needs my review"),
+    ("Tab, 1-3", "Switch list"),
+    ("r", "Refresh"),
+    ("a", "Switch GitHub account"),
+    ("?", "Help"),
+    ("q / Esc", "Quit"),
+];
+
+const PR_KEYS: &[(&str, &str)] = &[
     ("c", "Check out branch"),
     ("v", "View in terminal"),
     ("o", "Open in browser"),
     ("m", "Merge…"),
-    ("a", "Switch GitHub account"),
-    ("r", "Refresh"),
-    ("?", "Help"),
-    ("q / Esc", "Quit"),
+];
+
+const RUN_KEYS: &[(&str, &str)] = &[
+    ("v", "View jobs and steps"),
+    ("l", "Logs (failed steps only, if it failed)"),
+    ("w", "Watch live"),
+    ("e", "Rerun…"),
+    ("x", "Cancel (while running)"),
+    ("o", "Open in browser"),
 ];
 
 /// Draws the whole dashboard.
@@ -40,23 +54,40 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     .areas(frame.area());
 
     draw_header(frame, header, app);
-    if app.show_detail {
+    let (list, detail) = if app.show_detail {
         let [list, detail] =
             Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)])
                 .areas(body);
-        draw_list(frame, list, app);
-        draw_detail(frame, detail, app.selected());
+        (list, Some(detail))
     } else {
-        draw_list(frame, body, app);
+        (body, None)
+    };
+    match app.section {
+        Section::PullRequests => {
+            draw_pr_list(frame, list, app);
+            if let Some(area) = detail {
+                draw_pr_detail(frame, area, app.selected_pr());
+            }
+        }
+        Section::Actions => {
+            draw_run_list(frame, list, app);
+            if let Some(area) = detail {
+                draw_run_detail(frame, area, app.selected_run(), app.jobs.as_ref());
+            }
+        }
     }
     draw_status(frame, status, app);
-    frame.render_widget(
-        Line::from(" ↑↓ move · Enter details · c checkout · o browser · m merge · a account · Tab list · ? help · q quit")
-            .dark_gray(),
-        hints,
-    );
+    let hint = match app.section {
+        Section::PullRequests => {
+            " ←→ section · Enter details · c checkout · o browser · m merge · Tab list · a account · ? help · q quit"
+        }
+        Section::Actions => {
+            " ←→ section · Enter jobs · l logs · w watch · e rerun · x cancel · o browser · Tab list · ? help · q quit"
+        }
+    };
+    frame.render_widget(Line::from(hint).dark_gray(), hints);
     if app.overlay == Overlay::Help {
-        draw_help(frame);
+        draw_help(frame, app.section);
     }
 }
 
@@ -65,13 +96,32 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         " super-git ".bold().fg(Color::Black).bg(ACCENT),
         Span::raw(" "),
         Span::raw(app.repo.as_deref().unwrap_or("…")).bold(),
-        Span::raw("  as ").dark_gray(),
+        Span::raw(" as ").dark_gray(),
         Span::raw(app.account.as_deref().unwrap_or("…")).fg(ACCENT),
-        Span::raw("   "),
+        Span::raw("  "),
     ];
-    for (i, filter) in PrFilter::ALL.iter().enumerate() {
-        let label = format!(" {} {} ", i + 1, filter.label());
-        spans.push(if *filter == app.filter {
+    for section in Section::ALL {
+        let label = format!(" {} ", section.label());
+        spans.push(if section == app.section {
+            label.bold().fg(Color::Black).bg(ACCENT)
+        } else {
+            label.fg(ACCENT)
+        });
+    }
+    spans.push(Span::raw("  "));
+    let filters: Vec<(&str, bool)> = match app.section {
+        Section::PullRequests => PrFilter::ALL
+            .iter()
+            .map(|f| (f.label(), *f == app.pr_filter))
+            .collect(),
+        Section::Actions => RunFilter::ALL
+            .iter()
+            .map(|f| (f.label(), *f == app.run_filter))
+            .collect(),
+    };
+    for (i, (label, active)) in filters.into_iter().enumerate() {
+        let label = format!(" {} {label} ", i + 1);
+        spans.push(if active {
             label.fg(Color::Black).bg(Color::White)
         } else {
             label.dark_gray()
@@ -80,29 +130,47 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Line::from(spans), area);
 }
 
-fn draw_list(frame: &mut Frame, area: Rect, app: &mut App) {
-    let title = format!(" Pull requests ({}) ", app.prs.len());
-    let block = Block::bordered()
+fn list_block(title: String) -> Block<'static> {
+    Block::bordered()
         .title(title)
-        .border_style(Style::new().fg(ACCENT));
+        .border_style(Style::new().fg(ACCENT))
+}
 
-    if app.prs.is_empty() {
-        let text = if app.loading {
-            "Loading…"
-        } else {
-            "No pull requests here."
-        };
-        frame.render_widget(Paragraph::new(text).dark_gray().block(block), area);
+fn styled_table<'a>(table: Table<'a>, block: Block<'a>) -> Table<'a> {
+    table
+        .block(block)
+        .row_highlight_style(
+            Style::new()
+                .bg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▶ ")
+}
+
+fn draw_empty(frame: &mut Frame, area: Rect, block: Block<'_>, loading: bool, empty: &str) {
+    let text = if loading { "Loading…" } else { empty };
+    frame.render_widget(Paragraph::new(text).dark_gray().block(block), area);
+}
+
+fn draw_pr_list(frame: &mut Frame, area: Rect, app: &mut App) {
+    let block = list_block(format!(" Pull requests ({}) ", app.prs.items.len()));
+    if app.prs.items.is_empty() {
+        draw_empty(
+            frame,
+            area,
+            block,
+            app.prs.loading,
+            "No pull requests here.",
+        );
         return;
     }
-
-    let rows = app.prs.iter().map(|pr| {
+    let rows = app.prs.items.iter().map(|pr| {
         Row::new([
             Cell::from(format!("#{}", pr.number)).fg(ACCENT),
             Cell::from(pr.title.as_str()),
             Cell::from(pr.author.login.as_str()).dark_gray(),
             Cell::from(pr.head_ref_name.as_str()).magenta(),
-            status_cell(pr),
+            pr_status_cell(pr),
         ])
     });
     let table = Table::new(
@@ -119,34 +187,24 @@ fn draw_list(frame: &mut Frame, area: Rect, app: &mut App) {
         Row::new(["#", "Title", "Author", "Branch", "Status"])
             .bold()
             .underlined(),
-    )
-    .block(block)
-    .row_highlight_style(
-        Style::new()
-            .bg(Color::DarkGray)
-            .add_modifier(Modifier::BOLD),
-    )
-    .highlight_symbol("▶ ");
-    frame.render_stateful_widget(table, area, &mut app.table);
+    );
+    frame.render_stateful_widget(styled_table(table, block), area, &mut app.prs.table);
 }
 
-fn status_cell(pr: &PullRequest) -> Cell<'static> {
+fn pr_status_cell(pr: &PullRequest) -> Cell<'static> {
     if pr.is_draft {
         return Cell::from("draft").dark_gray();
     }
-    let status = pr.review_status();
     let color = match pr.review_decision.as_str() {
         "APPROVED" => Color::Green,
         "CHANGES_REQUESTED" => Color::Red,
         _ => Color::Yellow,
     };
-    Cell::from(status).fg(color)
+    Cell::from(pr.review_status()).fg(color)
 }
 
-fn draw_detail(frame: &mut Frame, area: Rect, pr: Option<&PullRequest>) {
-    let block = Block::bordered()
-        .title(" Details ")
-        .border_style(Style::new().fg(ACCENT));
+fn draw_pr_detail(frame: &mut Frame, area: Rect, pr: Option<&PullRequest>) {
+    let block = list_block(" Details ".to_owned());
     let Some(pr) = pr else {
         frame.render_widget(block, area);
         return;
@@ -175,13 +233,147 @@ fn draw_detail(frame: &mut Frame, area: Rect, pr: Option<&PullRequest>) {
     } else {
         lines.extend(Text::raw(pr.body.as_str()).lines);
     }
-
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
             .block(block),
         area,
     );
+}
+
+fn state_color(state: RunState) -> Color {
+    match state {
+        RunState::Success => Color::Green,
+        RunState::Failure => Color::Red,
+        RunState::InProgress | RunState::Queued | RunState::ActionRequired => Color::Yellow,
+        RunState::Cancelled | RunState::Skipped => Color::DarkGray,
+    }
+}
+
+fn state_span(state: RunState) -> Span<'static> {
+    Span::raw(format!("{} {}", state.symbol(), state.label())).fg(state_color(state))
+}
+
+fn draw_run_list(frame: &mut Frame, area: Rect, app: &mut App) {
+    let live = if app.has_active_runs() {
+        " · live"
+    } else {
+        ""
+    };
+    let block = list_block(format!(" Workflow runs ({}){live} ", app.runs.items.len()));
+    if app.runs.items.is_empty() {
+        draw_empty(
+            frame,
+            area,
+            block,
+            app.runs.loading,
+            "No workflow runs here.",
+        );
+        return;
+    }
+    let now = time::now();
+    let rows = app.runs.items.iter().map(|run| {
+        Row::new([
+            Cell::from(state_span(run.state())),
+            Cell::from(run.workflow_name.as_str()).fg(ACCENT),
+            Cell::from(run.display_title.as_str()),
+            Cell::from(run.head_branch.as_str()).magenta(),
+            Cell::from(run.event.as_str()).dark_gray(),
+            Cell::from(time::ago(&run.created_at, now)).dark_gray(),
+        ])
+    });
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(11),
+            Constraint::Fill(1),
+            Constraint::Fill(3),
+            Constraint::Fill(1),
+            Constraint::Length(12),
+            Constraint::Length(9),
+        ],
+    )
+    .header(
+        Row::new(["Status", "Workflow", "Title", "Branch", "Event", "Started"])
+            .bold()
+            .underlined(),
+    );
+    frame.render_stateful_widget(styled_table(table, block), area, &mut app.runs.table);
+}
+
+fn draw_run_detail(
+    frame: &mut Frame,
+    area: Rect,
+    run: Option<&WorkflowRun>,
+    jobs: Option<&JobsView>,
+) {
+    let block = list_block(" Jobs ".to_owned());
+    let Some(run) = run else {
+        frame.render_widget(block, area);
+        return;
+    };
+
+    let mut lines = vec![
+        Line::from(format!("{} #{}", run.workflow_name, run.number)).bold(),
+        Line::from(run.display_title.as_str()),
+        Line::from(vec![
+            state_span(run.state()),
+            Span::raw(format!("  on {} · {}", run.head_branch, run.event)).dark_gray(),
+        ]),
+    ];
+    if run.attempt > 1 {
+        lines.push(Line::from(format!("Attempt {}", run.attempt)).dark_gray());
+    }
+    lines.push(Line::from(run.url.as_str()).dark_gray().underlined());
+    lines.push(Line::default());
+
+    match jobs
+        .filter(|v| v.run_id == run.database_id)
+        .and_then(|v| v.jobs.as_ref())
+    {
+        None => lines.push(Line::from("Loading jobs…").dark_gray()),
+        Some(Err(err)) => lines.push(Line::from(err.as_str()).red()),
+        Some(Ok(jobs)) if jobs.is_empty() => lines.push(Line::from("No jobs.").dark_gray()),
+        Some(Ok(jobs)) => {
+            for job in jobs {
+                lines.extend(job_lines(job));
+            }
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block),
+        area,
+    );
+}
+
+/// A job line, followed by its failed or running steps.
+fn job_lines(job: &Job) -> Vec<Line<'_>> {
+    let state = job.state();
+    let elapsed = match (
+        time::parse_utc(&job.started_at),
+        time::parse_utc(&job.completed_at),
+    ) {
+        (Some(start), Some(end)) => time::duration(end - start),
+        (Some(start), None) => time::duration(time::now() - start),
+        _ => String::new(),
+    };
+    let mut lines = vec![Line::from(vec![
+        Span::raw(format!("{} ", state.symbol())).fg(state_color(state)),
+        Span::raw(job.name.as_str()),
+        Span::raw(format!("  {elapsed}")).dark_gray(),
+    ])];
+    for step in &job.steps {
+        let step_state = step.state();
+        if matches!(step_state, RunState::Failure | RunState::InProgress) {
+            lines.push(Line::from(vec![
+                Span::raw(format!("    {} ", step_state.symbol())).fg(state_color(step_state)),
+                Span::raw(step.name.as_str()),
+            ]));
+        }
+    }
+    lines
 }
 
 fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
@@ -194,43 +386,43 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
             };
             Line::from(format!(" {}", status.text)).fg(color)
         }
-        None if app.loading => Line::from(" Loading…").dark_gray(),
+        None if app.loading() => Line::from(" Loading…").dark_gray(),
         None => Line::default(),
     };
     frame.render_widget(line, area);
 }
 
-fn draw_help(frame: &mut Frame) {
-    let width = 56;
-    let height = u16::try_from(KEYS.len())
+fn draw_help(frame: &mut Frame, section: Section) {
+    let (title, section_keys) = match section {
+        Section::PullRequests => (" Pull request keys ", PR_KEYS),
+        Section::Actions => (" Actions keys ", RUN_KEYS),
+    };
+    let mut lines: Vec<Line> = section_keys.iter().map(key_line).collect();
+    lines.push(Line::default());
+    lines.extend(COMMON_KEYS.iter().map(key_line));
+    lines.push(Line::default());
+    lines.push(Line::from(" Press any key to close").dark_gray());
+
+    let width = 60;
+    let height = u16::try_from(lines.len())
         .unwrap_or(u16::MAX)
-        .saturating_add(4);
+        .saturating_add(2);
     let [area] = Layout::horizontal([Constraint::Length(width)])
         .flex(Flex::Center)
         .areas(frame.area());
     let [area] = Layout::vertical([Constraint::Length(height)])
         .flex(Flex::Center)
         .areas(area);
-
-    let mut lines: Vec<Line> = KEYS
-        .iter()
-        .map(|(key, description)| {
-            Line::from(vec![
-                format!(" {key:<10}").fg(ACCENT).bold(),
-                Span::raw(*description),
-            ])
-        })
-        .collect();
-    lines.push(Line::default());
-    lines.push(Line::from(" Press any key to close").dark_gray());
-
     frame.render_widget(Clear, area);
     frame.render_widget(
-        Paragraph::new(lines).block(
-            Block::bordered()
-                .title(" Keys ")
-                .border_style(Style::new().fg(ACCENT)),
-        ),
+        Paragraph::new(lines).block(list_block(title.to_owned())),
         area,
     );
+}
+
+fn key_line(&(key, description): &(&str, &'static str)) -> Line<'static> {
+    Line::from(vec![
+        format!(" {key:<14}").fg(ACCENT).bold(),
+        Span::raw(description),
+    ])
 }
