@@ -14,7 +14,7 @@ It asks before installing anything.
 **Linux / macOS**
 
 ```sh
-git clone <repo-url> super-git
+git clone https://github.com/BeastInBash/super-git-cli.git super-git
 cd super-git
 ./install.sh            # add --yes to skip the questions, --no-auth to skip GitHub login
 ```
@@ -22,7 +22,7 @@ cd super-git
 **Windows** (PowerShell)
 
 ```powershell
-git clone <repo-url> super-git
+git clone https://github.com/BeastInBash/super-git-cli.git super-git
 cd super-git
 powershell -ExecutionPolicy Bypass -File .\install.ps1    # -Yes, -NoAuth
 ```
