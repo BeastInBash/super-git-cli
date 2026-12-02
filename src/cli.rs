@@ -53,6 +53,15 @@ pub enum Command {
     /// Work with issues.
     #[command(subcommand, visible_alias = "issues")]
     Issue(IssueCommand),
+    /// Commit your changes, pull, and push: one step to get in sync with GitHub.
+    Sync {
+        /// Commit message; a suggestion is offered if omitted.
+        #[arg(short, long)]
+        message: Option<String>,
+        /// Confirmation and dry-run options.
+        #[command(flatten)]
+        run: RunOptions,
+    },
     /// Create, download and manage releases.
     #[command(subcommand, visible_aliases = ["releases", "rel"])]
     Release(ReleaseCommand),

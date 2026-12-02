@@ -54,6 +54,10 @@ pub fn run(cli: Cli) -> Result<()> {
             commands::account::choose_at_startup(&gh, account, is_interactive())?;
             issue_command(&gh, command)
         }
+        Some(Command::Sync { message, run }) => {
+            commands::account::choose_at_startup(&gh, account, is_interactive())?;
+            commands::sync::run(&gh, message, run, is_interactive())
+        }
         Some(Command::Release(command)) => {
             commands::account::choose_at_startup(&gh, account, is_interactive())?;
             release_command(&gh, command)

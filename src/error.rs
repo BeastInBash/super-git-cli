@@ -67,6 +67,14 @@ pub enum Error {
         available: String,
     },
 
+    /// The folder can't be synced as it is; the message says why and what to do.
+    #[error("{0}")]
+    CannotSync(String),
+
+    /// `git pull --rebase` stopped on conflicts; the user resolves them in git.
+    #[error("sync stopped because of conflicts (see above)")]
+    SyncConflict,
+
     /// A picker had nothing to offer, e.g. no open pull requests.
     #[error("no {0} found")]
     NothingToPick(&'static str),

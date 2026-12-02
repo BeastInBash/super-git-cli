@@ -140,6 +140,8 @@ pub enum Action {
     Refresh,
     /// Choose another GitHub account.
     SwitchAccount,
+    /// Commit, pull and push the repository in the current folder.
+    Sync,
     /// Act on the pull request with this number.
     Pr(PrAction, u64),
     /// Act on the issue with this number.
@@ -562,6 +564,7 @@ impl App {
             KeyCode::Char(c @ '1'..='9') => return self.select_filter(usize::from(c as u8 - b'1')),
             KeyCode::Char('r') => return Action::Refresh,
             KeyCode::Char('a') => return Action::SwitchAccount,
+            KeyCode::Char('s') => return Action::Sync,
             KeyCode::Char(c) => {
                 return match self.section {
                     Section::PullRequests => self.pr_key(c),
@@ -923,6 +926,12 @@ mod tests {
     fn a_key_should_switch_account() {
         let mut app = loaded_app();
         assert_eq!(press(&mut app, KeyCode::Char('a')), Action::SwitchAccount);
+    }
+
+    #[test]
+    fn s_should_sync_from_any_section() {
+        let mut app = releases_app();
+        assert_eq!(press(&mut app, KeyCode::Char('s')), Action::Sync);
     }
 
     #[test]

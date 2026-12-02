@@ -24,8 +24,9 @@ const COMMON_KEYS: &[(&str, &str)] = &[
     ("gg / G", "First / last"),
     ("Ctrl-d / Ctrl-u", "Half a page down / up"),
     ("Enter", "Toggle details"),
-    ("Tab, 1-3", "Switch list"),
+    ("Tab, 1-4", "Switch list"),
     ("r", "Refresh"),
+    ("s", "Sync: commit, pull and push this folder"),
     ("a", "Switch GitHub account"),
     ("?", "Help"),
     ("q / Esc", "Quit"),
@@ -132,19 +133,19 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_status(frame, status, app);
     let hint = match app.section {
         Section::PullRequests => {
-            " h/l section · j/k move · Enter details · c checkout · d diff · R review · C comment · w checks · m merge · ? help · q quit"
+            " h/l section · j/k move · Enter details · c checkout · d diff · R review · C comment · w checks · m merge · s sync · ? help · q quit"
         }
         Section::Issues => {
-            " h/l section · j/k move · Enter details · v view · c comment · x close · n new · o browser · Tab list · ? help · q quit"
+            " h/l section · j/k move · Enter details · v view · c comment · x close · n new · o browser · Tab list · s sync · ? help · q quit"
         }
         Section::Actions => {
-            " h/l section · j/k move · Enter jobs · L logs · w watch · e rerun · x cancel · o browser · Tab list · ? help · q quit"
+            " h/l section · j/k move · Enter jobs · L logs · w watch · e rerun · x cancel · o browser · Tab list · s sync · ? help · q quit"
         }
         Section::Releases => {
-            " h/l section · j/k move · Enter notes & files · v view · d download · n new · x delete · o browser · ? help · q quit"
+            " h/l section · j/k move · Enter notes & files · v view · d download · n new · x delete · o browser · s sync · ? help · q quit"
         }
         Section::Repos => {
-            " h/l section · j/k move · Enter details · c clone · v readme · o browser · Tab list · a account · ? help · q quit"
+            " h/l section · j/k move · Enter details · c clone · v readme · o browser · Tab list · a account · s sync · ? help · q quit"
         }
     };
     frame.render_widget(Line::from(hint).dark_gray(), hints);

@@ -111,6 +111,15 @@ impl<R: Runner> Gh<R> {
         self.json(&pr::list(filter, limit))
     }
 
+    /// The open pull request from `branch`, if there is one.
+    ///
+    /// # Errors
+    /// Fails if `gh` fails or returns unexpected JSON.
+    pub fn pull_request_for(&self, branch: &str) -> Result<Option<pr::PrRef>, GhError> {
+        let prs: Vec<pr::PrRef> = self.json(&pr::for_branch(branch))?;
+        Ok(prs.into_iter().next())
+    }
+
     /// Fetches one pull request, including its checks.
     ///
     /// # Errors

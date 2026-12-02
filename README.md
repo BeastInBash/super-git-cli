@@ -49,6 +49,18 @@ super-git pr review [N]      # approve, request changes, or comment (--approve, 
 super-git pr comment [N]     # press e to write it in $EDITOR
 ```
 
+Everyday sync:
+
+```sh
+super-git sync                 # commit your changes, pull (rebase) and push, in one step
+super-git sync -m "Fix login"  # with your own message; otherwise one is suggested
+```
+
+`sync` lists what changed, suggests a commit message (e.g. `Update main.rs, cli.rs`), shows
+the git steps and asks once. A new branch is pushed with tracking set up, and you're
+offered a pull request for it. If the pull hits conflicts, it stops and explains how to
+finish. In the dashboard, press `s` from any section.
+
 Issues:
 
 ```sh
@@ -150,6 +162,7 @@ While runs are queued or in progress, the Actions list refreshes itself every 10
 | `Enter` | Toggle the details pane (PR description, or a run's jobs and failed steps) |
 | `Tab`, number keys | Switch list (e.g. Open / Assigned to me / Created by me / Closed for issues) |
 | `r` | Refresh |
+| `s` | Sync: commit, pull and push this folder |
 | `a` | Switch GitHub account |
 | `?` | Help |
 | `q`, `Esc` | Quit |

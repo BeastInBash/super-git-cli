@@ -110,6 +110,14 @@ where
             Action::None => {}
             Action::Refresh => self.refresh(),
             Action::SwitchAccount => self.switch_account(terminal)?,
+            Action::Sync => {
+                let title = format!("Sync {}", current_dir_label());
+                let result = suspended(terminal, &title, Pause::Yes, || {
+                    commands::sync::run(&self.gh, None, RunOptions::default(), true)
+                })?;
+                self.report(result, "In sync with GitHub".to_owned());
+                self.load_pull_requests();
+            }
             Action::Pr(action, number) => self.pr_action(action, number, terminal)?,
             Action::Issue(action, number) => self.issue_action(action, number, terminal)?,
             Action::Release(action, tag) => self.release_action(action, &tag, terminal)?,

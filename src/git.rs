@@ -67,7 +67,7 @@ pub struct GitStep {
 }
 
 impl GitStep {
-    fn new(args: &[&str]) -> Self {
+    pub(crate) fn new(args: &[&str]) -> Self {
         Self {
             args: args.iter().map(|&a| a.to_owned()).collect(),
         }
@@ -96,6 +96,219 @@ impl GitStep {
             })
         }
     }
+}
+
+impl GitStep {
+    /// Runs the step attached to the terminal, so git's own output (and any
+    /// prompt, e.g. for a signing passphrase) reaches the user.
+    ///
+    /// # Errors
+    /// Fails if git cannot be started or exits unsuccessfully.
+    pub fn run_live(&self, dir: &Path) -> Result<(), GitError> {
+        let status = Command::new("git")
+            .args(&self.args)
+            .current_dir(dir)
+            .status()
+            .map_err(|source| GitError::Spawn {
+                command: self.to_string(),
+                source,
+            })?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(GitError::Failed {
+                command: self.to_string(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    /// Whether this step is a `git pull`.
+    pub fn is_pull(&self) -> bool {
+        self.args.first().is_some_and(|a| a == "pull")
+    }
+}
+
+/// The checked-out branch, or `None` when HEAD is detached.
+pub fn current_branch(dir: &Path) -> Option<String> {
+    output(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+}
+
+/// The branch's upstream, e.g. `origin/main`, if it has one.
+pub fn upstream(dir: &Path) -> Option<String> {
+    output(
+        dir,
+        &[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ],
+    )
+}
+
+/// Whether `origin` has a branch called `branch` (asks the remote).
+pub fn remote_branch_exists(dir: &Path, branch: &str) -> bool {
+    output(
+        dir,
+        &["ls-remote", "--exit-code", "--heads", "origin", branch],
+    )
+    .is_some()
+}
+
+/// A rebase, merge or cherry-pick that was started and not finished.
+pub fn operation_in_progress(dir: &Path) -> Option<&'static str> {
+    let markers = [
+        ("rebase-merge", "a rebase"),
+        ("rebase-apply", "a rebase"),
+        ("MERGE_HEAD", "a merge"),
+        ("CHERRY_PICK_HEAD", "a cherry-pick"),
+    ];
+    markers.into_iter().find_map(|(marker, name)| {
+        let path = output(dir, &["rev-parse", "--git-path", marker])?;
+        dir.join(path).exists().then_some(name)
+    })
+}
+
+/// A changed file in the working tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    /// The two-letter `git status --porcelain` code, e.g. ` M` or `??`.
+    pub code: String,
+    /// The path, relative to the repository root.
+    pub path: String,
+}
+
+impl Change {
+    /// What happened to the file, in words.
+    pub fn kind(&self) -> ChangeKind {
+        let code = self.code.as_str();
+        if code == "??" || code.contains('A') {
+            ChangeKind::Added
+        } else if code.contains('D') {
+            ChangeKind::Deleted
+        } else if code.contains('R') {
+            ChangeKind::Renamed
+        } else {
+            ChangeKind::Modified
+        }
+    }
+
+    fn file_name(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or(&self.path)
+    }
+}
+
+/// What happened to a changed file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeKind {
+    /// A new file.
+    Added,
+    /// A changed file.
+    Modified,
+    /// A removed file.
+    Deleted,
+    /// A moved file.
+    Renamed,
+}
+
+impl ChangeKind {
+    /// A short label for lists.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Added => "new",
+            Self::Modified => "modified",
+            Self::Deleted => "deleted",
+            Self::Renamed => "renamed",
+        }
+    }
+}
+
+/// Uncommitted changes, including untracked files.
+pub fn changes(dir: &Path) -> Vec<Change> {
+    // Not `output`: its trimming would eat the leading space of ` M path`.
+    let out = Command::new("git")
+        .args(["status", "--porcelain=v1", "--untracked-files=all"])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    match out {
+        Ok(out) if out.status.success() => parse_status(&String::from_utf8_lossy(&out.stdout)),
+        _ => Vec::new(),
+    }
+}
+
+fn parse_status(out: &str) -> Vec<Change> {
+    out.lines()
+        .filter(|line| line.len() > 3)
+        .map(|line| {
+            let path = &line[3..];
+            // Renames are listed as `old -> new`; the new path is the one that remains.
+            let path = path.rsplit(" -> ").next().unwrap_or(path);
+            Change {
+                code: line[..2].to_owned(),
+                path: path.trim_matches('"').to_owned(),
+            }
+        })
+        .collect()
+}
+
+/// A commit message describing `changes`, e.g. `Update main.rs, cli.rs` or
+/// `Add 4 files`.
+pub fn suggested_message(changes: &[Change]) -> String {
+    let verb = if changes.iter().all(|c| c.kind() == ChangeKind::Added) {
+        "Add"
+    } else if changes.iter().all(|c| c.kind() == ChangeKind::Deleted) {
+        "Delete"
+    } else {
+        "Update"
+    };
+    match changes {
+        [] => "Update".to_owned(),
+        [_, _, _, _, ..] => format!("{verb} {} files", changes.len()),
+        _ => {
+            let names: Vec<&str> = changes.iter().map(Change::file_name).collect();
+            format!("{verb} {}", names.join(", "))
+        }
+    }
+}
+
+/// The state `sync` works from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncPlan {
+    /// The commit message, or `None` when there is nothing to commit.
+    pub message: Option<String>,
+    /// The checked-out branch.
+    pub branch: String,
+    /// Whether the branch already tracks a remote branch.
+    pub has_upstream: bool,
+    /// Whether `origin` already has a branch with this name.
+    pub remote_branch_exists: bool,
+}
+
+/// The git steps that commit (if needed), bring in remote changes and push.
+pub fn sync_steps(plan: &SyncPlan) -> Vec<GitStep> {
+    let mut steps = Vec::new();
+    if let Some(message) = &plan.message {
+        steps.push(GitStep::new(&["add", "--all"]));
+        steps.push(GitStep::new(&["commit", "--message", message]));
+    }
+    if plan.has_upstream {
+        steps.push(GitStep::new(&["pull", "--rebase"]));
+        steps.push(GitStep::new(&["push"]));
+    } else {
+        if plan.remote_branch_exists {
+            steps.push(GitStep::new(&["pull", "--rebase", "origin", &plan.branch]));
+        }
+        steps.push(GitStep::new(&[
+            "push",
+            "--set-upstream",
+            "origin",
+            &plan.branch,
+        ]));
+    }
+    steps
 }
 
 impl fmt::Display for GitStep {
@@ -190,6 +403,84 @@ mod tests {
     }
 
     /// A fresh, empty folder under the system temp dir, removed on drop.
+    fn change(code: &str, path: &str) -> Change {
+        Change {
+            code: code.to_owned(),
+            path: path.to_owned(),
+        }
+    }
+
+    #[test]
+    fn status_should_parse_codes_and_renames() {
+        assert_eq!(
+            parse_status(" M src/main.rs\n?? notes.md\nR  old.rs -> new.rs\n"),
+            [
+                change(" M", "src/main.rs"),
+                change("??", "notes.md"),
+                change("R ", "new.rs")
+            ]
+        );
+    }
+
+    #[test]
+    fn message_should_name_up_to_three_files() {
+        let changes = [change(" M", "src/main.rs"), change("??", "notes.md")];
+        assert_eq!(suggested_message(&changes), "Update main.rs, notes.md");
+    }
+
+    #[test]
+    fn message_should_count_many_new_files() {
+        let changes = vec![change("??", "a"); 5];
+        assert_eq!(suggested_message(&changes), "Add 5 files");
+    }
+
+    #[test]
+    fn sync_with_upstream_should_commit_pull_and_push() {
+        let plan = SyncPlan {
+            message: Some("Fix typo".into()),
+            branch: "main".into(),
+            has_upstream: true,
+            remote_branch_exists: true,
+        };
+        assert_eq!(
+            rendered(&sync_steps(&plan)),
+            [
+                "git add --all",
+                "git commit --message 'Fix typo'",
+                "git pull --rebase",
+                "git push"
+            ]
+        );
+    }
+
+    #[test]
+    fn new_branch_should_be_pushed_with_upstream() {
+        let plan = SyncPlan {
+            message: None,
+            branch: "feat/x".into(),
+            has_upstream: false,
+            remote_branch_exists: false,
+        };
+        assert_eq!(
+            rendered(&sync_steps(&plan)),
+            ["git push --set-upstream origin feat/x"]
+        );
+    }
+
+    #[test]
+    fn untracked_existing_remote_branch_should_be_pulled_first() {
+        let plan = SyncPlan {
+            message: None,
+            branch: "dev".into(),
+            has_upstream: false,
+            remote_branch_exists: true,
+        };
+        assert_eq!(
+            sync_steps(&plan)[0].to_string(),
+            "git pull --rebase origin dev"
+        );
+    }
+
     struct TempFolder(PathBuf);
 
     impl TempFolder {
@@ -206,6 +497,27 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn changes_should_keep_the_first_path_intact() {
+        let folder = TempFolder::new("changes");
+        let git = |args: &[&str]| GitStep::new(args).run(&folder.0).unwrap();
+        git(&["init", "--quiet"]);
+        std::fs::write(folder.0.join("notes.txt"), "one\n").unwrap();
+        git(&["add", "notes.txt"]);
+        git(&[
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "--quiet",
+            "-m",
+            "init",
+        ]);
+        std::fs::write(folder.0.join("notes.txt"), "two\n").unwrap();
+        assert_eq!(changes(&folder.0), [change(" M", "notes.txt")]);
     }
 
     #[test]

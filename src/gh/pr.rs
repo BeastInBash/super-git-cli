@@ -402,6 +402,23 @@ pub fn details(number: u64) -> GhCommand {
         .flag("--json", PR_JSON_FIELDS)
 }
 
+/// A pull request's number and address.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PrRef {
+    /// The PR number.
+    pub number: u64,
+    /// Its web address.
+    pub url: String,
+}
+
+/// `gh pr list --head <branch>`: open PRs from `branch`, as JSON.
+pub fn for_branch(branch: &str) -> GhCommand {
+    GhCommand::new(["pr", "list"])
+        .flag("--head", branch)
+        .flag("--state", "open")
+        .flag("--json", "number,url")
+}
+
 /// The kind of review to leave.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewKind {
