@@ -44,6 +44,20 @@ pub enum Error {
     #[error("the update failed; see cargo's output above (your current version is unchanged)")]
     UpdateFailed,
 
+    /// A local `git` command failed.
+    #[error(transparent)]
+    Git(#[from] crate::git::GitError),
+
+    /// A file could not be read or written.
+    #[error("could not write {path}")]
+    File {
+        /// The file.
+        path: String,
+        /// The OS error.
+        #[source]
+        source: io::Error,
+    },
+
     /// A workflow name matched none of the repository's workflows.
     #[error("no active workflow named `{name}` (available: {available})")]
     UnknownWorkflow {

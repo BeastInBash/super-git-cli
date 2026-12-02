@@ -45,6 +45,21 @@ super-git pr view [N] --web  # show a PR in the terminal or browser
 super-git pr merge           # pick a PR, a merge method and branch cleanup
 ```
 
+Repositories:
+
+```sh
+super-git repo new             # publish this folder (git init + first commit + push), or create an empty repo
+super-git repo clone           # pick one of your repos, or search all of GitHub
+super-git repo fork [OWNER/NAME]   # fork the current repo (adds a remote) or another one
+super-git repo list [OWNER]    # -f all | sources | forks
+super-git repo view [OWNER/NAME] --web
+```
+
+`repo new` suggests a name from the folder, lets you pick an owner (you or one of your
+organizations), visibility and description, and when publishing offers a `.gitignore`
+template matching the project (Rust, Node, Go, Python, …) before the first commit.
+For an empty repository it can add a README, `.gitignore` and license, and clone it.
+
 GitHub Actions:
 
 ```sh
@@ -89,7 +104,7 @@ lists every account.
 
 ### Dashboard keys
 
-The dashboard has two sections, **Pull requests** and **Actions**. Navigation uses Vim motions
+The dashboard has three sections, **Pull requests**, **Actions** and **Repos**. Navigation uses Vim motions
 (arrow keys also work).
 While runs are queued or in progress, the Actions list refreshes itself every 10 seconds.
 
@@ -100,22 +115,22 @@ While runs are queued or in progress, the Actions list refreshes itself every 10
 | `gg` / `G` | First / last |
 | `Ctrl-d` / `Ctrl-u` | Half a page down / up |
 | `Enter` | Toggle the details pane (PR description, or a run's jobs and failed steps) |
-| `Tab`, `1`–`3` | Switch list: Open / Mine / Needs my review, or Recent / Failed / Running |
+| `Tab`, `1`–`3` | Switch list: Open / Mine / Needs my review · Recent / Failed / Running · All / Sources / Forks |
 | `r` | Refresh |
 | `a` | Switch GitHub account |
 | `?` | Help |
 | `q`, `Esc` | Quit |
 
-| Key | Pull requests | Actions |
-| --- | --- | --- |
-| `c` | Check out the branch | |
-| `m` | Merge (asks for method) | |
-| `v` | View in the terminal | View jobs and steps |
-| `L` | | Logs (only the failed steps, if it failed) |
-| `w` | | Watch live |
-| `e` | | Rerun (asks: failed jobs only, or all) |
-| `x` | | Cancel (while running) |
-| `o` | Open in the browser | Open in the browser |
+| Key | Pull requests | Actions | Repos |
+| --- | --- | --- | --- |
+| `c` | Check out the branch | | Clone into the current folder |
+| `m` | Merge (asks for method) | | |
+| `v` | View in the terminal | View jobs and steps | Show the README |
+| `L` | | Logs (only the failed steps, if it failed) | |
+| `w` | | Watch live | |
+| `e` | | Rerun (asks: failed jobs only, or all) | |
+| `x` | | Cancel (while running) | |
+| `o` | Open in the browser | Open in the browser | Open in the browser |
 
 ## Development
 

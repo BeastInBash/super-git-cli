@@ -21,9 +21,10 @@ use crate::cli::RunOptions;
 use crate::commands;
 use crate::error::{Error, Result};
 use crate::gh::auth::Account;
+use crate::gh::repo::{self, RepoFilter};
 use crate::gh::run::{self, RunQuery, RunView};
 use crate::gh::{Gh, GhCommand, Runner, pr};
-use app::{Action, App, Message, PrAction, RunAction, Section, StatusKind};
+use app::{Action, App, Message, PrAction, RepoAction, RunAction, Section, StatusKind};
 
 /// How many PRs or runs the dashboard loads per list.
 const LIST_LIMIT: u32 = 100;
@@ -103,6 +104,7 @@ where
             Action::SwitchAccount => self.switch_account(terminal)?,
             Action::Pr(action, number) => self.pr_action(action, number, terminal)?,
             Action::Run(action, id) => self.run_action(action, id, terminal)?,
+            Action::Repo(action, name) => self.repo_action(action, &name, terminal)?,
         }
         Ok(())
     }
@@ -170,6 +172,29 @@ where
         Ok(())
     }
 
+    fn repo_action(
+        &mut self,
+        action: RepoAction,
+        name: &str,
+        terminal: &mut DefaultTerminal,
+    ) -> Result<()> {
+        match action {
+            RepoAction::Open => self.open_in_browser(&repo::view(Some(name), true)),
+            RepoAction::View => {
+                let result = self.run_in_terminal(terminal, &repo::view(Some(name), false))?;
+                self.report_errors(result);
+            }
+            RepoAction::Clone => {
+                let title = format!("Cloning {name} into {}", current_dir_label());
+                let result = suspended(terminal, &title, Pause::Yes, || {
+                    commands::repo::clone_named(&self.gh, name)
+                })?;
+                self.report(result, format!("Cloned {name}"));
+            }
+        }
+        Ok(())
+    }
+
     fn switch_account(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         let result = suspended(terminal, "Switch GitHub account", Pause::No, || {
             commands::account::switch(&self.gh, None)
@@ -182,6 +207,7 @@ where
                 self.load_repo();
                 self.load_pull_requests();
                 self.reload_runs();
+                self.load_repos();
             }
             Err(err) => self.report_errors(Err(err)),
         }
@@ -227,6 +253,7 @@ where
         match self.app.section {
             Section::PullRequests => self.load_pull_requests(),
             Section::Actions => self.reload_runs(),
+            Section::Repos => self.load_repos(),
         }
     }
 
@@ -280,6 +307,16 @@ where
         });
     }
 
+    fn load_repos(&mut self) {
+        let request = self.app.repos.start_loading();
+        let filter: RepoFilter = self.app.repo_filter;
+        let gh = self.gh.clone();
+        self.spawn_load(move || Message::Repos {
+            request,
+            result: gh.repositories(None, filter, LIST_LIMIT),
+        });
+    }
+
     fn load_jobs(&self, run_id: u64) {
         let gh = self.gh.clone();
         self.spawn_load(move || Message::Jobs {
@@ -296,6 +333,14 @@ where
             let _ = tx.send(load());
         });
     }
+}
+
+/// The folder super-git was started in, for messages.
+fn current_dir_label() -> String {
+    std::env::current_dir().map_or_else(
+        |_| "the current folder".to_owned(),
+        |d| d.display().to_string(),
+    )
 }
 
 /// Whether to wait for Enter before returning to the dashboard.

@@ -1,0 +1,5 @@
+[
+  {"description":"A friendly front-end for gh","isArchived":false,"isFork":false,"nameWithOwner":"alice/super-git-cli","primaryLanguage":{"name":"Rust"},"stargazerCount":12,"updatedAt":"2026-12-02T06:32:33Z","url":"https://github.com/alice/super-git-cli","visibility":"PUBLIC"},
+  {"description":"","isArchived":false,"isFork":false,"nameWithOwner":"alice/dotfiles","primaryLanguage":null,"stargazerCount":0,"updatedAt":"2026-11-20T10:00:00Z","url":"https://github.com/alice/dotfiles","visibility":"PRIVATE"},
+  {"description":"Terminal UI library","isArchived":false,"isFork":true,"nameWithOwner":"alice/ratatui","primaryLanguage":{"name":"Rust"},"stargazerCount":0,"updatedAt":"2026-10-01T10:00:00Z","url":"https://github.com/alice/ratatui","visibility":"PUBLIC"}
+]

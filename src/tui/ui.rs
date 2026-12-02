@@ -9,6 +9,7 @@ use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, Wrap};
 
 use super::app::{App, JobsView, Overlay, Section, StatusKind};
 use crate::gh::pr::{PrFilter, PullRequest};
+use crate::gh::repo::{RepoFilter, Repository};
 use crate::gh::run::{Job, RunFilter, RunState, WorkflowRun};
 use crate::time;
 
@@ -16,7 +17,7 @@ const ACCENT: Color = Color::Cyan;
 
 /// Keys that work everywhere, as `(key, description)`.
 const COMMON_KEYS: &[(&str, &str)] = &[
-    ("h / l", "Section: pull requests / actions"),
+    ("h / l", "Section: pull requests / actions / repos"),
     ("j / k", "Move down / up"),
     ("gg / G", "First / last"),
     ("Ctrl-d / Ctrl-u", "Half a page down / up"),
@@ -33,6 +34,12 @@ const PR_KEYS: &[(&str, &str)] = &[
     ("v", "View in terminal"),
     ("o", "Open in browser"),
     ("m", "Merge…"),
+];
+
+const REPO_KEYS: &[(&str, &str)] = &[
+    ("c", "Clone into the current folder"),
+    ("v", "View README in terminal"),
+    ("o", "Open in browser"),
 ];
 
 const RUN_KEYS: &[(&str, &str)] = &[
@@ -76,6 +83,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 draw_run_detail(frame, area, app.selected_run(), app.jobs.as_ref());
             }
         }
+        Section::Repos => {
+            draw_repo_list(frame, list, app);
+            if let Some(area) = detail {
+                draw_repo_detail(frame, area, app.selected_repo());
+            }
+        }
     }
     draw_status(frame, status, app);
     let hint = match app.section {
@@ -84,6 +97,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
         Section::Actions => {
             " h/l section · j/k move · Enter jobs · L logs · w watch · e rerun · x cancel · o browser · Tab list · ? help · q quit"
+        }
+        Section::Repos => {
+            " h/l section · j/k move · Enter details · c clone · v readme · o browser · Tab list · a account · ? help · q quit"
         }
     };
     frame.render_widget(Line::from(hint).dark_gray(), hints);
@@ -118,6 +134,10 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         Section::Actions => RunFilter::ALL
             .iter()
             .map(|f| (f.label(), *f == app.run_filter))
+            .collect(),
+        Section::Repos => RepoFilter::ALL
+            .iter()
+            .map(|f| (f.label(), *f == app.repo_filter))
             .collect(),
     };
     for (i, (label, active)) in filters.into_iter().enumerate() {
@@ -377,6 +397,104 @@ fn job_lines(job: &Job) -> Vec<Line<'_>> {
     lines
 }
 
+fn draw_repo_list(frame: &mut Frame, area: Rect, app: &mut App) {
+    let block = list_block(format!(" Repositories ({}) ", app.repos.items.len()));
+    if app.repos.items.is_empty() {
+        draw_empty(
+            frame,
+            area,
+            block,
+            app.repos.loading,
+            "No repositories here.",
+        );
+        return;
+    }
+    let now = time::now();
+    let rows = app.repos.items.iter().map(|repo| {
+        let visibility = repo.visibility.to_lowercase();
+        let visibility = if repo.is_fork {
+            format!("{visibility} fork")
+        } else {
+            visibility
+        };
+        Row::new([
+            Cell::from(repo.name()).fg(ACCENT),
+            Cell::from(visibility).dark_gray(),
+            Cell::from(repo.language()).magenta(),
+            Cell::from(format!("★ {}", repo.stargazer_count)).yellow(),
+            Cell::from(time::ago(&repo.updated_at, now)).dark_gray(),
+            Cell::from(repo.description.as_str()),
+        ])
+    });
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Fill(2),
+            Constraint::Length(13),
+            Constraint::Length(12),
+            Constraint::Length(7),
+            Constraint::Length(9),
+            Constraint::Fill(3),
+        ],
+    )
+    .header(
+        Row::new([
+            "Name",
+            "Visibility",
+            "Language",
+            "Stars",
+            "Updated",
+            "Description",
+        ])
+        .bold()
+        .underlined(),
+    );
+    frame.render_stateful_widget(styled_table(table, block), area, &mut app.repos.table);
+}
+
+fn draw_repo_detail(frame: &mut Frame, area: Rect, repo: Option<&Repository>) {
+    let block = list_block(" Details ".to_owned());
+    let Some(repo) = repo else {
+        frame.render_widget(block, area);
+        return;
+    };
+    let mut lines = vec![
+        Line::from(repo.name_with_owner.as_str()).bold(),
+        Line::default(),
+    ];
+    if repo.description.is_empty() {
+        lines.push(Line::from("No description.").dark_gray().italic());
+    } else {
+        lines.push(Line::from(repo.description.as_str()));
+    }
+    lines.push(Line::default());
+    let mut facts = vec![repo.visibility.to_lowercase()];
+    if repo.is_fork {
+        facts.push("fork".to_owned());
+    }
+    if !repo.language().is_empty() {
+        facts.push(repo.language().to_owned());
+    }
+    facts.push(format!("★ {}", repo.stargazer_count));
+    lines.push(Line::from(facts.join(" · ")).dark_gray());
+    lines.push(Line::from(format!("Updated: {}", repo.updated_at)).dark_gray());
+    lines.push(Line::from(repo.url.as_str()).dark_gray().underlined());
+    lines.push(Line::default());
+    lines.push(
+        Line::from(format!(
+            "Clone with c, or: gh repo clone {}",
+            repo.name_with_owner
+        ))
+        .dark_gray(),
+    );
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block),
+        area,
+    );
+}
+
 fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
     let line = match &app.status {
         Some(status) => {
@@ -397,6 +515,7 @@ fn draw_help(frame: &mut Frame, section: Section) {
     let (title, section_keys) = match section {
         Section::PullRequests => (" Pull request keys ", PR_KEYS),
         Section::Actions => (" Actions keys ", RUN_KEYS),
+        Section::Repos => (" Repository keys ", REPO_KEYS),
     };
     let mut lines: Vec<Line> = section_keys.iter().map(key_line).collect();
     lines.push(Line::default());

@@ -8,6 +8,7 @@ pub mod auth;
 mod command;
 mod error;
 pub mod pr;
+pub mod repo;
 pub mod run;
 mod runner;
 
@@ -20,6 +21,7 @@ pub use runner::{Runner, SystemRunner};
 
 use auth::Account;
 use pr::{PrFilter, PullRequest};
+use repo::{License, RepoFilter, Repository, SearchResult};
 use run::{Job, RunQuery, Workflow, WorkflowRun};
 
 /// The repository `gh` resolved for the current directory (or `--repo`).
@@ -94,8 +96,7 @@ impl<R: Runner> Gh<R> {
     pub fn branches(&self) -> Result<Vec<String>, GhError> {
         let cmd = GhCommand::new(["api", "repos/{owner}/{repo}/branches", "--paginate"])
             .flag("--jq", ".[].name");
-        let out = self.runner.capture(&cmd)?;
-        Ok(out.lines().map(str::to_owned).collect())
+        Ok(lines(&self.runner.capture(&cmd)?))
     }
 
     /// Lists open pull requests matching `filter`.
@@ -135,6 +136,75 @@ impl<R: Runner> Gh<R> {
         self.json(&run::workflows())
     }
 
+    /// Lists your repositories, or `owner`'s.
+    ///
+    /// # Errors
+    /// Fails if `gh` fails or returns unexpected JSON.
+    pub fn repositories(
+        &self,
+        owner: Option<&str>,
+        filter: RepoFilter,
+        limit: u32,
+    ) -> Result<Vec<Repository>, GhError> {
+        self.json(&repo::list(owner, filter, limit))
+    }
+
+    /// Searches all of GitHub for repositories.
+    ///
+    /// # Errors
+    /// Fails if `gh` fails or returns unexpected JSON.
+    pub fn search_repositories(
+        &self,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<SearchResult>, GhError> {
+        self.json(&repo::search(query, limit))
+    }
+
+    /// The login of the active account.
+    ///
+    /// # Errors
+    /// Fails if `gh api` fails.
+    pub fn login(&self) -> Result<String, GhError> {
+        let cmd = GhCommand::new(["api", "user"]).flag("--jq", ".login");
+        Ok(self.runner.capture(&cmd)?.trim().to_owned())
+    }
+
+    /// The organizations the active account belongs to.
+    ///
+    /// # Errors
+    /// Fails if `gh api` fails.
+    pub fn organizations(&self) -> Result<Vec<String>, GhError> {
+        let cmd = GhCommand::new(["api", "user/orgs"]).flag("--jq", ".[].login");
+        Ok(lines(&self.runner.capture(&cmd)?))
+    }
+
+    /// The names of the `.gitignore` templates GitHub offers.
+    ///
+    /// # Errors
+    /// Fails if `gh` fails.
+    pub fn gitignore_templates(&self) -> Result<Vec<String>, GhError> {
+        Ok(lines(&self.runner.capture(&repo::gitignore_templates())?))
+    }
+
+    /// The contents of the `.gitignore` template `name`.
+    ///
+    /// # Errors
+    /// Fails if `gh api` fails.
+    pub fn gitignore_template(&self, name: &str) -> Result<String, GhError> {
+        self.runner.capture(&repo::gitignore_template(name))
+    }
+
+    /// The licenses GitHub can add to a new repository.
+    ///
+    /// # Errors
+    /// Fails if `gh` fails.
+    pub fn licenses(&self) -> Result<Vec<License>, GhError> {
+        Ok(repo::parse_licenses(
+            &self.runner.capture(&repo::licenses())?,
+        ))
+    }
+
     /// Runs `cmd` and returns its stdout, for commands without a typed wrapper.
     ///
     /// # Errors
@@ -168,6 +238,16 @@ impl<R: Runner> Gh<R> {
             source,
         })
     }
+}
+
+/// Non-empty, trimmed lines of `output`.
+fn lines(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 #[cfg(test)]

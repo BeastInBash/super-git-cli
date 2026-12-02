@@ -3,6 +3,7 @@
 pub mod account;
 pub mod doctor;
 pub mod pr;
+pub mod repo;
 pub mod run;
 pub mod update;
 pub mod workflow;

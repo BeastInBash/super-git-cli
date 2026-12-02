@@ -3,6 +3,7 @@
 use clap::{Args, Parser, Subcommand};
 
 use crate::gh::pr::{MergeMethod, PrFilter};
+use crate::gh::repo::{RepoFilter, Visibility};
 use crate::gh::run::RunFilter;
 
 /// GitHub from your terminal, without memorizing `gh` flags.
@@ -48,6 +49,9 @@ pub enum Command {
     /// Work with pull requests.
     #[command(subcommand, visible_alias = "prs")]
     Pr(PrCommand),
+    /// Create, publish, clone, fork and browse repositories.
+    #[command(subcommand, visible_alias = "repos")]
+    Repo(RepoCommand),
     /// Work with GitHub Actions workflow runs.
     #[command(subcommand, visible_aliases = ["runs", "actions"])]
     Run(RunCommand),
@@ -106,6 +110,77 @@ pub enum PrCommand {
     },
     /// Merge a pull request.
     Merge(MergeArgs),
+}
+
+/// Repository commands. Anything you leave out is asked for interactively.
+#[derive(Debug, Subcommand)]
+pub enum RepoCommand {
+    /// Create a repository: publish the current folder, or start an empty one.
+    #[command(visible_alias = "create")]
+    New(NewRepoArgs),
+    /// Clone a repository; pick one of yours or search GitHub if omitted.
+    Clone {
+        /// OWNER/NAME to clone.
+        repo: Option<String>,
+        /// Folder to clone into (default: the repository name).
+        dir: Option<String>,
+    },
+    /// Fork a repository: the current one, or OWNER/NAME.
+    Fork {
+        /// OWNER/NAME to fork; the current repository (or a search) if omitted.
+        repo: Option<String>,
+        /// Clone the fork into this folder.
+        #[arg(long, conflicts_with = "no_clone")]
+        clone: bool,
+        /// Do not clone the fork.
+        #[arg(long)]
+        no_clone: bool,
+        /// Confirmation and dry-run options.
+        #[command(flatten)]
+        run: RunOptions,
+    },
+    /// List your repositories (or OWNER's).
+    #[command(visible_alias = "ls")]
+    List {
+        /// Whose repositories; yours if omitted.
+        owner: Option<String>,
+        /// Which repositories to show.
+        #[arg(short, long, value_enum, default_value_t)]
+        filter: RepoFilter,
+        /// Maximum number to show.
+        #[arg(short = 'L', long, default_value_t = 30)]
+        limit: u32,
+    },
+    /// Show a repository's README, or open it in the browser.
+    View {
+        /// OWNER/NAME; the current repository if omitted.
+        repo: Option<String>,
+        /// Open in the browser instead.
+        #[arg(short, long)]
+        web: bool,
+    },
+}
+
+/// Options for `repo new`.
+#[derive(Debug, Args)]
+pub struct NewRepoArgs {
+    /// Repository name, or ORG/NAME; suggested from the folder name if omitted.
+    pub name: Option<String>,
+    /// Who can see it; asked for if omitted.
+    #[arg(short, long, value_enum)]
+    pub visibility: Option<Visibility>,
+    /// Description.
+    #[arg(short, long)]
+    pub description: Option<String>,
+    /// Create an empty repository even if this folder could be published.
+    #[arg(long)]
+    pub empty: bool,
+    /// Use the given values and defaults without asking.
+    #[arg(long)]
+    pub no_prompt: bool,
+    /// Confirmation and dry-run options.
+    #[command(flatten)]
+    pub run: RunOptions,
 }
 
 /// Workflow run commands. Omit the run ID to pick from a list.

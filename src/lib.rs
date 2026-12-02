@@ -10,6 +10,7 @@ pub mod cli;
 pub mod commands;
 mod error;
 pub mod gh;
+mod git;
 mod time;
 pub mod tui;
 
@@ -17,7 +18,7 @@ pub use error::{Error, Result};
 
 use std::io::IsTerminal;
 
-use cli::{Cli, Command, PrCommand, RunCommand, WorkflowCommand};
+use cli::{Cli, Command, PrCommand, RepoCommand, RunCommand, WorkflowCommand};
 use gh::run::{RunQuery, RunView};
 use gh::{Gh, SystemRunner};
 
@@ -45,6 +46,28 @@ pub fn run(cli: Cli) -> Result<()> {
             gh.version()?;
             let account = commands::account::choose_at_startup(&gh, account, is_interactive())?;
             tui::run(&gh, account)
+        }
+        Some(Command::Repo(command)) => {
+            commands::account::choose_at_startup(&gh, account, is_interactive())?;
+            match command {
+                RepoCommand::New(args) => commands::repo::new(&gh, args),
+                RepoCommand::Clone { repo, dir } => commands::repo::clone(&gh, repo, dir),
+                RepoCommand::Fork {
+                    repo,
+                    clone,
+                    no_clone,
+                    run,
+                } => {
+                    let clone = (clone || no_clone).then_some(clone);
+                    commands::repo::fork(&gh, repo, clone, run)
+                }
+                RepoCommand::List {
+                    owner,
+                    filter,
+                    limit,
+                } => commands::repo::list(&gh, owner.as_deref(), filter, limit),
+                RepoCommand::View { repo, web } => commands::repo::view(&gh, repo.as_deref(), web),
+            }
         }
         Some(Command::Run(command)) => {
             commands::account::choose_at_startup(&gh, account, is_interactive())?;

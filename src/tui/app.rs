@@ -4,6 +4,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::TableState;
 
 use crate::gh::pr::{PrFilter, PullRequest};
+use crate::gh::repo::{RepoFilter, Repository};
 use crate::gh::run::{Job, RunFilter, RunState, RunView, WorkflowRun};
 use crate::gh::{GhError, Repo};
 
@@ -15,17 +16,20 @@ pub enum Section {
     PullRequests,
     /// GitHub Actions workflow runs.
     Actions,
+    /// Your repositories.
+    Repos,
 }
 
 impl Section {
     /// Every section, in tab order.
-    pub const ALL: [Self; 2] = [Self::PullRequests, Self::Actions];
+    pub const ALL: [Self; 3] = [Self::PullRequests, Self::Actions, Self::Repos];
 
     /// The tab label.
     pub fn label(self) -> &'static str {
         match self {
             Self::PullRequests => "Pull requests",
             Self::Actions => "Actions",
+            Self::Repos => "Repos",
         }
     }
 
@@ -66,8 +70,19 @@ pub enum RunAction {
     Cancel,
 }
 
-/// Something the event loop must do in response to a key press.
+/// What to do with a repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoAction {
+    /// Clone it into the current folder.
+    Clone,
+    /// Show its README in the terminal.
+    View,
+    /// Open it in the browser.
+    Open,
+}
+
+/// Something the event loop must do in response to a key press.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     /// Nothing beyond the state change already made.
     None,
@@ -79,6 +94,8 @@ pub enum Action {
     Pr(PrAction, u64),
     /// Act on the workflow run with this id.
     Run(RunAction, u64),
+    /// Act on the repository with this `OWNER/NAME`.
+    Repo(RepoAction, String),
 }
 
 /// Results delivered by background workers.
@@ -99,6 +116,13 @@ pub enum Message {
         request: u64,
         /// The loaded runs or the failure.
         result: Result<Vec<WorkflowRun>, GhError>,
+    },
+    /// A repository list finished loading.
+    Repos {
+        /// The id from [`ListView::start_loading`]; stale results are dropped.
+        request: u64,
+        /// The loaded repositories or the failure.
+        result: Result<Vec<Repository>, GhError>,
     },
     /// A run's jobs finished loading.
     Jobs {
@@ -251,6 +275,10 @@ pub struct App {
     pub run_filter: RunFilter,
     /// Workflow runs for the active filter.
     pub runs: ListView<WorkflowRun>,
+    /// The active repository filter.
+    pub repo_filter: RepoFilter,
+    /// Your repositories for the active filter.
+    pub repos: ListView<Repository>,
     /// Jobs of the selected run, when the detail pane shows them.
     pub jobs: Option<JobsView>,
     /// Whether the detail pane is open.
@@ -276,11 +304,17 @@ impl App {
         self.runs.selected()
     }
 
+    /// The selected repository.
+    pub fn selected_repo(&self) -> Option<&Repository> {
+        self.repos.selected()
+    }
+
     /// Whether the visible section is loading.
     pub fn loading(&self) -> bool {
         match self.section {
             Section::PullRequests => self.prs.loading,
             Section::Actions => self.runs.loading,
+            Section::Repos => self.repos.loading,
         }
     }
 
@@ -329,6 +363,9 @@ impl App {
             Message::Runs { request, result } => {
                 self.runs.finish(request, result, |run| run.database_id)
             }
+            Message::Repos { request, result } => self
+                .repos
+                .finish(request, result, |repo| repo.name_with_owner.clone()),
             Message::Jobs { run_id, result } => {
                 if let Some(view) = self.jobs.as_mut().filter(|v| v.run_id == run_id) {
                     view.jobs = Some(result.map_err(|err| err.to_string()));
@@ -383,6 +420,7 @@ impl App {
                 return match self.section {
                     Section::PullRequests => self.pr_key(c),
                     Section::Actions => self.run_key(c),
+                    Section::Repos => self.repo_key(c),
                 };
             }
             _ => {}
@@ -420,6 +458,18 @@ impl App {
         Action::Run(action, run.database_id)
     }
 
+    fn repo_key(&self, key: char) -> Action {
+        let action = match key {
+            'c' => RepoAction::Clone,
+            'v' => RepoAction::View,
+            'o' => RepoAction::Open,
+            _ => return Action::None,
+        };
+        self.selected_repo().map_or(Action::None, |repo| {
+            Action::Repo(action, repo.name_with_owner.clone())
+        })
+    }
+
     fn set_section(&mut self, section: Section) -> Action {
         if section == self.section {
             return Action::None;
@@ -428,6 +478,7 @@ impl App {
         let list_loaded = match section {
             Section::PullRequests => self.prs.loaded || self.prs.loading,
             Section::Actions => self.runs.loaded || self.runs.loading,
+            Section::Repos => self.repos.loaded || self.repos.loading,
         };
         if list_loaded {
             Action::None
@@ -440,6 +491,7 @@ impl App {
         match self.section {
             Section::PullRequests => self.set_pr_filter(self.pr_filter.next()),
             Section::Actions => self.set_run_filter(self.run_filter.next()),
+            Section::Repos => self.set_repo_filter(self.repo_filter.next()),
         }
     }
 
@@ -451,6 +503,9 @@ impl App {
             Section::Actions => RunFilter::ALL
                 .get(index)
                 .map_or(Action::None, |&f| self.set_run_filter(f)),
+            Section::Repos => RepoFilter::ALL
+                .get(index)
+                .map_or(Action::None, |&f| self.set_repo_filter(f)),
         }
     }
 
@@ -472,10 +527,20 @@ impl App {
         Action::Refresh
     }
 
+    fn set_repo_filter(&mut self, filter: RepoFilter) -> Action {
+        if filter == self.repo_filter {
+            return Action::None;
+        }
+        self.repo_filter = filter;
+        self.repos.clear();
+        Action::Refresh
+    }
+
     fn move_selection(&mut self, delta: isize) {
         match self.section {
             Section::PullRequests => self.prs.move_selection(delta),
             Section::Actions => self.runs.move_selection(delta),
+            Section::Repos => self.repos.move_selection(delta),
         }
     }
 }
@@ -510,6 +575,19 @@ mod tests {
         app.apply(Message::Runs {
             request,
             result: Ok(runs()),
+        });
+        app
+    }
+
+    fn repos_app() -> App {
+        let mut app = actions_app();
+        app.section = Section::Repos;
+        let request = app.repos.start_loading();
+        app.apply(Message::Repos {
+            request,
+            result: Ok(
+                serde_json::from_str(include_str!("../../tests/fixtures/repo_list.json")).unwrap(),
+            ),
         });
         app
     }
@@ -629,8 +707,31 @@ mod tests {
 
     #[test]
     fn l_on_last_section_should_stay() {
-        let mut app = actions_app();
+        let mut app = repos_app();
         assert_eq!(press(&mut app, KeyCode::Char('l')), Action::None);
+    }
+
+    #[test]
+    fn l_from_actions_should_open_repos_and_refresh() {
+        let mut app = actions_app();
+        assert_eq!(press(&mut app, KeyCode::Char('l')), Action::Refresh);
+    }
+
+    #[test]
+    fn c_in_repos_should_clone_selected_repository() {
+        let mut app = repos_app();
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(
+            press(&mut app, KeyCode::Char('c')),
+            Action::Repo(RepoAction::Clone, "alice/dotfiles".into())
+        );
+    }
+
+    #[test]
+    fn tab_in_repos_should_switch_to_sources() {
+        let mut app = repos_app();
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.repo_filter, RepoFilter::Sources);
     }
 
     #[test]
