@@ -91,9 +91,11 @@ pub fn with_pager<R: Runner>(gh: &Gh<R>, cmd: GhCommand) -> GhCommand {
 }
 
 /// Whether `program` is an executable file on `PATH`.
+/// On Windows the file is `program.exe`.
 pub(crate) fn on_path(program: &str) -> bool {
+    let file = format!("{program}{}", std::env::consts::EXE_SUFFIX);
     std::env::var_os("PATH")
-        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(&file).is_file()))
 }
 
 /// Offers the repository's branches, default branch first.
@@ -120,6 +122,16 @@ fn truncate(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn on_path_should_find_git() {
+        assert!(on_path("git"));
+    }
+
+    #[test]
+    fn on_path_should_not_find_a_made_up_program() {
+        assert!(!on_path("definitely-not-a-real-program-42"));
+    }
 
     #[test]
     fn truncate_should_keep_short_strings() {

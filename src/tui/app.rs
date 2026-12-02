@@ -957,7 +957,7 @@ mod tests {
             request: stale,
             result: Ok(prs()),
         });
-        assert!(app.prs.items.is_empty());
+        assert_eq!(app.prs.items, Vec::new());
     }
 
     #[test]

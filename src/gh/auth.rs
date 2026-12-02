@@ -88,7 +88,7 @@ mod tests {
 
     #[test]
     fn parse_accounts_should_accept_no_hosts() {
-        assert!(parse_accounts(r#"{"hosts":{}}"#).unwrap().is_empty());
+        assert_eq!(parse_accounts(r#"{"hosts":{}}"#).unwrap(), Vec::new());
     }
 
     #[test]

@@ -399,7 +399,7 @@ mod tests {
         let state = FolderState::Unpublished {
             root: PathBuf::from("/x"),
         };
-        assert!(first_commit_steps(&state, "Init").is_empty());
+        assert_eq!(first_commit_steps(&state, "Init"), Vec::new());
     }
 
     /// A fresh, empty folder under the system temp dir, removed on drop.
