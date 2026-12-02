@@ -16,9 +16,10 @@ const ACCENT: Color = Color::Cyan;
 
 /// Keys that work everywhere, as `(key, description)`.
 const COMMON_KEYS: &[(&str, &str)] = &[
-    ("← / →", "Switch section: pull requests / actions"),
-    ("j / ↓, k / ↑", "Move down / up"),
-    ("g / G", "First / last"),
+    ("h / l", "Section: pull requests / actions"),
+    ("j / k", "Move down / up"),
+    ("gg / G", "First / last"),
+    ("Ctrl-d / Ctrl-u", "Half a page down / up"),
     ("Enter", "Toggle details"),
     ("Tab, 1-3", "Switch list"),
     ("r", "Refresh"),
@@ -36,7 +37,7 @@ const PR_KEYS: &[(&str, &str)] = &[
 
 const RUN_KEYS: &[(&str, &str)] = &[
     ("v", "View jobs and steps"),
-    ("l", "Logs (failed steps only, if it failed)"),
+    ("L", "Logs (failed steps only, if it failed)"),
     ("w", "Watch live"),
     ("e", "Rerun…"),
     ("x", "Cancel (while running)"),
@@ -79,10 +80,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_status(frame, status, app);
     let hint = match app.section {
         Section::PullRequests => {
-            " ←→ section · Enter details · c checkout · o browser · m merge · Tab list · a account · ? help · q quit"
+            " h/l section · j/k move · Enter details · c checkout · o browser · m merge · Tab list · a account · ? help · q quit"
         }
         Section::Actions => {
-            " ←→ section · Enter jobs · l logs · w watch · e rerun · x cancel · o browser · Tab list · ? help · q quit"
+            " h/l section · j/k move · Enter jobs · L logs · w watch · e rerun · x cancel · o browser · Tab list · ? help · q quit"
         }
     };
     frame.render_widget(Line::from(hint).dark_gray(), hints);
@@ -403,7 +404,7 @@ fn draw_help(frame: &mut Frame, section: Section) {
     lines.push(Line::default());
     lines.push(Line::from(" Press any key to close").dark_gray());
 
-    let width = 60;
+    let width = 62;
     let height = u16::try_from(lines.len())
         .unwrap_or(u16::MAX)
         .saturating_add(2);
@@ -422,7 +423,7 @@ fn draw_help(frame: &mut Frame, section: Section) {
 
 fn key_line(&(key, description): &(&str, &'static str)) -> Line<'static> {
     Line::from(vec![
-        format!(" {key:<14}").fg(ACCENT).bold(),
+        format!(" {key:<16}").fg(ACCENT).bold(),
         Span::raw(description),
     ])
 }

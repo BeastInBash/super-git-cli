@@ -89,13 +89,16 @@ lists every account.
 
 ### Dashboard keys
 
-The dashboard has two sections, **Pull requests** and **Actions**; switch with `←`/`→`.
+The dashboard has two sections, **Pull requests** and **Actions**. Navigation uses Vim motions
+(arrow keys also work).
 While runs are queued or in progress, the Actions list refreshes itself every 10 seconds.
 
 | Key | Everywhere |
 | --- | --- |
-| `←` / `→` | Switch section |
-| `j`/`k`, `↓`/`↑`, `g`/`G` | Move |
+| `h` / `l` | Switch section |
+| `j` / `k` | Move down / up |
+| `gg` / `G` | First / last |
+| `Ctrl-d` / `Ctrl-u` | Half a page down / up |
 | `Enter` | Toggle the details pane (PR description, or a run's jobs and failed steps) |
 | `Tab`, `1`–`3` | Switch list: Open / Mine / Needs my review, or Recent / Failed / Running |
 | `r` | Refresh |
@@ -108,7 +111,7 @@ While runs are queued or in progress, the Actions list refreshes itself every 10
 | `c` | Check out the branch | |
 | `m` | Merge (asks for method) | |
 | `v` | View in the terminal | View jobs and steps |
-| `l` | | Logs (only the failed steps, if it failed) |
+| `L` | | Logs (only the failed steps, if it failed) |
 | `w` | | Watch live |
 | `e` | | Rerun (asks: failed jobs only, or all) |
 | `x` | | Cancel (while running) |

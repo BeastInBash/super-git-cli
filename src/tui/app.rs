@@ -29,13 +29,16 @@ impl Section {
         }
     }
 
-    fn next(self) -> Self {
-        match self {
-            Self::PullRequests => Self::Actions,
-            Self::Actions => Self::PullRequests,
-        }
+    /// The section `offset` tabs away, stopping at the first and last.
+    fn step(self, offset: isize) -> Self {
+        let index = Self::ALL.iter().position(|&s| s == self).unwrap_or(0);
+        let last = Self::ALL.len() - 1;
+        Self::ALL[index.saturating_add_signed(offset).min(last)]
     }
 }
+
+/// How far `Ctrl-d` / `Ctrl-u` move the selection.
+const HALF_PAGE: isize = 10;
 
 /// What to do with a pull request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,6 +261,8 @@ pub struct App {
     pub status: Option<Status>,
     /// Set when the user asks to quit.
     pub should_quit: bool,
+    /// Set after a first `g`, so a second one jumps to the top (`gg`).
+    pending_g: bool,
 }
 
 impl App {
@@ -337,9 +342,19 @@ impl App {
     }
 
     /// Updates state for `key` and returns any side effect to perform.
+    ///
+    /// Navigation follows Vim: `h`/`l` switch section, `j`/`k` move,
+    /// `gg`/`G` jump to the top/bottom, `Ctrl-d`/`Ctrl-u` move half a page.
+    /// Arrow keys keep working as a fallback.
     pub fn handle_key(&mut self, key: KeyEvent) -> Action {
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            self.should_quit = true;
+        let after_g = std::mem::take(&mut self.pending_g);
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('c') => self.should_quit = true,
+                KeyCode::Char('d') => self.move_selection(HALF_PAGE),
+                KeyCode::Char('u') => self.move_selection(-HALF_PAGE),
+                _ => {}
+            }
             return Action::None;
         }
         if self.overlay == Overlay::Help {
@@ -351,14 +366,15 @@ impl App {
             KeyCode::Esc if self.show_detail => self.show_detail = false,
             KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
             KeyCode::Char('?') => self.overlay = Overlay::Help,
-            KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
-            KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
-            KeyCode::Home | KeyCode::Char('g') => self.move_selection(isize::MIN),
-            KeyCode::End | KeyCode::Char('G') => self.move_selection(isize::MAX),
+            KeyCode::Char('j') | KeyCode::Down => self.move_selection(1),
+            KeyCode::Char('k') | KeyCode::Up => self.move_selection(-1),
+            KeyCode::Char('g') if after_g => self.move_selection(isize::MIN),
+            KeyCode::Char('g') => self.pending_g = true,
+            KeyCode::Home => self.move_selection(isize::MIN),
+            KeyCode::Char('G') | KeyCode::End => self.move_selection(isize::MAX),
             KeyCode::Enter => self.show_detail = !self.show_detail,
-            KeyCode::Left | KeyCode::Right | KeyCode::BackTab => {
-                return self.set_section(self.section.next());
-            }
+            KeyCode::Char('h') | KeyCode::Left => return self.set_section(self.section.step(-1)),
+            KeyCode::Char('l') | KeyCode::Right => return self.set_section(self.section.step(1)),
             KeyCode::Tab => return self.next_filter(),
             KeyCode::Char(c @ '1'..='9') => return self.select_filter(usize::from(c as u8 - b'1')),
             KeyCode::Char('r') => return Action::Refresh,
@@ -393,8 +409,8 @@ impl App {
         let state = run.state();
         let action = match key {
             'v' => RunAction::View(RunView::Summary),
-            'l' if state == RunState::Failure => RunAction::View(RunView::FailedLogs),
-            'l' => RunAction::View(RunView::FullLogs),
+            'L' if state == RunState::Failure => RunAction::View(RunView::FailedLogs),
+            'L' => RunAction::View(RunView::FullLogs),
             'o' => RunAction::View(RunView::Web),
             'w' => RunAction::Watch,
             'e' => RunAction::Rerun(state),
@@ -405,6 +421,9 @@ impl App {
     }
 
     fn set_section(&mut self, section: Section) -> Action {
+        if section == self.section {
+            return Action::None;
+        }
         self.section = section;
         let list_loaded = match section {
             Section::PullRequests => self.prs.loaded || self.prs.loading,
@@ -596,23 +615,77 @@ mod tests {
     }
 
     #[test]
-    fn switching_to_unloaded_actions_should_refresh() {
+    fn l_should_switch_to_unloaded_actions_and_refresh() {
         let mut app = loaded_app();
-        assert_eq!(press(&mut app, KeyCode::Right), Action::Refresh);
+        assert_eq!(press(&mut app, KeyCode::Char('l')), Action::Refresh);
+    }
+
+    #[test]
+    fn h_should_switch_back_to_pull_requests() {
+        let mut app = actions_app();
+        press(&mut app, KeyCode::Char('h'));
+        assert_eq!(app.section, Section::PullRequests);
+    }
+
+    #[test]
+    fn l_on_last_section_should_stay() {
+        let mut app = actions_app();
+        assert_eq!(press(&mut app, KeyCode::Char('l')), Action::None);
     }
 
     #[test]
     fn switching_back_to_loaded_section_should_not_refresh() {
         let mut app = actions_app();
-        assert_eq!(press(&mut app, KeyCode::Left), Action::None);
+        assert_eq!(press(&mut app, KeyCode::Char('h')), Action::None);
     }
 
     #[test]
-    fn l_key_should_show_failed_logs_for_failed_run() {
+    fn gg_should_jump_to_the_top() {
         let mut app = actions_app();
-        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('G'));
+        press(&mut app, KeyCode::Char('g'));
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(app.runs.table.selected(), Some(0));
+    }
+
+    #[test]
+    fn single_g_should_not_move() {
+        let mut app = actions_app();
+        press(&mut app, KeyCode::Char('G'));
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(app.runs.table.selected(), Some(2));
+    }
+
+    #[test]
+    fn g_then_other_key_should_not_jump() {
+        let mut app = actions_app();
+        press(&mut app, KeyCode::Char('G'));
+        press(&mut app, KeyCode::Char('g'));
+        press(&mut app, KeyCode::Char('k'));
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(app.runs.table.selected(), Some(1));
+    }
+
+    #[test]
+    fn ctrl_d_should_move_half_a_page_down() {
+        let mut app = actions_app();
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert_eq!(app.runs.table.selected(), Some(2));
+    }
+
+    #[test]
+    fn ctrl_d_should_not_trigger_section_keys() {
+        let mut app = loaded_app();
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!((action, app.should_quit), (Action::None, true));
+    }
+
+    #[test]
+    fn shift_l_should_show_failed_logs_for_failed_run() {
+        let mut app = actions_app();
+        press(&mut app, KeyCode::Char('j'));
         assert_eq!(
-            press(&mut app, KeyCode::Char('l')),
+            press(&mut app, KeyCode::Char('L')),
             Action::Run(RunAction::View(RunView::FailedLogs), 1002)
         );
     }
