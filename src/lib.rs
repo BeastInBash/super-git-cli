@@ -11,6 +11,7 @@ pub mod commands;
 mod error;
 pub mod gh;
 mod git;
+mod pager;
 mod time;
 pub mod tui;
 
@@ -54,6 +55,7 @@ pub fn run(cli: Cli) -> Result<()> {
             commands::account::choose_at_startup(&gh, account, is_interactive())?;
             issue_command(&gh, command)
         }
+        Some(Command::Search(args)) => search(&gh, account, args),
         Some(Command::Sync { message, run }) => {
             commands::account::choose_at_startup(&gh, account, is_interactive())?;
             commands::sync::run(&gh, message, run, is_interactive())
@@ -139,6 +141,58 @@ fn repo_command(gh: &Gh, account: Option<&str>, command: RepoCommand) -> Result<
     }
 }
 
+fn search(gh: &Gh, account: Option<&str>, args: cli::SearchArgs) -> Result<()> {
+    use cli::SearchKind;
+    use commands::search::{Kind, Outcome, Request};
+    use gh::search::{IssueKind, Scope};
+    if !is_interactive() {
+        return Err(Error::CannotBrowse(
+            "search needs an interactive terminal to show results".into(),
+        ));
+    }
+    let account = commands::account::choose_at_startup(gh, account, true)?;
+    let (kind, query, state) = match args.kind {
+        None => (None, None, None),
+        Some(SearchKind::Repos(query)) => (Some(Kind::Repos), Some(query), None),
+        Some(SearchKind::Issues { query, prs, state }) => {
+            let kind = if prs {
+                IssueKind::Both
+            } else {
+                IssueKind::Issues
+            };
+            (Some(Kind::Issues(kind)), Some(query), state)
+        }
+        Some(SearchKind::Prs { query, state }) => (
+            Some(Kind::Issues(IssueKind::PullRequests)),
+            Some(query),
+            state,
+        ),
+        Some(SearchKind::Code(query)) => (Some(Kind::Code), Some(query), None),
+    };
+    let request = match query {
+        None => Request {
+            kind,
+            limit: 30,
+            ..Request::default()
+        },
+        Some(query) => Request {
+            kind,
+            query: (!query.words.is_empty()).then(|| query.words.join(" ")),
+            scope: Scope {
+                repo: query.in_repo,
+                owner: query.owner,
+                language: query.language,
+            },
+            state: state.map(cli::SearchState::as_str),
+            limit: query.limit,
+        },
+    };
+    match commands::search::run(gh, request)? {
+        Outcome::Done => Ok(()),
+        Outcome::Browse { repo, path } => tui::browse(gh, account, repo, None, path),
+    }
+}
+
 /// Opens the file browser on `repo` (or the current repository).
 fn browse(
     gh: &Gh,
@@ -163,7 +217,7 @@ fn browse(
             )
         })?,
     };
-    tui::browse(gh, account, repo, branch)
+    tui::browse(gh, account, repo, branch, String::new())
 }
 
 fn issue_command(gh: &Gh, command: IssueCommand) -> Result<()> {

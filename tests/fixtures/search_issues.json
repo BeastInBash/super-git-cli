@@ -1,0 +1,4 @@
+[
+  {"author":{"login":"carol"},"commentsCount":0,"isPullRequest":false,"labels":[{"name":"bug"}],"number":12,"repository":{"name":"cli","nameWithOwner":"cli/cli"},"state":"open","title":"Crash on start","updatedAt":"2026-11-30T10:00:00Z","url":"https://github.com/cli/cli/issues/12"},
+  {"author":{"login":"dave"},"commentsCount":3,"isPullRequest":true,"labels":[],"number":77,"repository":{"name":"cli","nameWithOwner":"cli/cli"},"state":"closed","title":"Fix crash on start","updatedAt":"2026-11-29T10:00:00Z","url":"https://github.com/cli/cli/pull/77"}
+]

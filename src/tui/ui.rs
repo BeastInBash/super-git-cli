@@ -28,6 +28,7 @@ const COMMON_KEYS: &[(&str, &str)] = &[
     ("Enter", "Toggle details"),
     ("Tab, 1-4", "Switch list"),
     ("r", "Refresh"),
+    ("/", "Search GitHub: repos, issues, PRs, code"),
     ("s", "Sync: commit, pull and push this folder"),
     ("a", "Switch GitHub account"),
     ("?", "Help"),
@@ -160,19 +161,19 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_status(frame, status, app);
     let hint = match app.section {
         Section::PullRequests => {
-            " h/l section · j/k move · Enter details · c checkout · d diff · R review · C comment · w checks · m merge · s sync · ? help · q quit"
+            " h/l section · j/k move · Enter details · c checkout · d diff · R review · C comment · w checks · m merge · / search · s sync · ? help"
         }
         Section::Issues => {
-            " h/l section · j/k move · Enter details · v view · c comment · x close · n new · o browser · Tab list · s sync · ? help · q quit"
+            " h/l section · j/k move · Enter details · v view · c comment · x close · n new · o browser · Tab list · / search · s sync · ? help"
         }
         Section::Actions => {
-            " h/l section · j/k move · Enter jobs · L logs · w watch · e rerun · x cancel · o browser · Tab list · s sync · ? help · q quit"
+            " h/l section · j/k move · Enter jobs · L logs · w watch · e rerun · x cancel · o browser · Tab list · / search · s sync · ? help"
         }
         Section::Releases => {
-            " h/l section · j/k move · Enter notes & files · v view · d download · n new · x delete · o browser · s sync · ? help · q quit"
+            " h/l section · j/k move · Enter notes & files · v view · d download · n new · x delete · o browser · / search · s sync · ? help"
         }
         Section::Repos => {
-            " h/l section · j/k move · Enter details · f files · c clone · v readme · o browser · Tab list · s sync · ? help · q quit"
+            " h/l section · j/k move · Enter details · f files · c clone · v readme · o browser · Tab list · / search · s sync · ? help"
         }
     };
     frame.render_widget(Line::from(hint).dark_gray(), hints);

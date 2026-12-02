@@ -14,6 +14,7 @@ pub mod release;
 pub mod repo;
 pub mod run;
 mod runner;
+pub mod search;
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -234,6 +235,47 @@ impl<R: Runner> Gh<R> {
     /// Fails if `gh` fails or returns unexpected JSON.
     pub fn release(&self, tag: Option<&str>) -> Result<ReleaseDetails, GhError> {
         self.json(&release::details(tag))
+    }
+
+    /// Searches all of GitHub for repositories, most-starred first.
+    ///
+    /// # Errors
+    /// Fails if `gh` fails or returns unexpected JSON.
+    pub fn find_repositories(
+        &self,
+        query: &str,
+        scope: &search::Scope,
+        limit: u32,
+    ) -> Result<Vec<SearchResult>, GhError> {
+        self.json(&search::repos(query, scope, limit))
+    }
+
+    /// Searches issues and/or pull requests.
+    ///
+    /// # Errors
+    /// Fails if `gh` fails or returns unexpected JSON.
+    pub fn find_issues(
+        &self,
+        query: &str,
+        kind: search::IssueKind,
+        state: Option<&str>,
+        scope: &search::Scope,
+        limit: u32,
+    ) -> Result<Vec<search::IssueHit>, GhError> {
+        self.json(&search::issues(query, kind, state, scope, limit))
+    }
+
+    /// Searches code.
+    ///
+    /// # Errors
+    /// Fails if `gh` fails or returns unexpected JSON.
+    pub fn find_code(
+        &self,
+        query: &str,
+        scope: &search::Scope,
+        limit: u32,
+    ) -> Result<Vec<search::CodeHit>, GhError> {
+        self.json(&search::code(query, scope, limit))
     }
 
     /// Lists your repositories, or `owner`'s.

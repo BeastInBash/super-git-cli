@@ -63,13 +63,21 @@ where
 ///
 /// # Errors
 /// Fails if the terminal cannot be used.
-pub fn browse<R>(gh: &Gh<R>, account: Account, repo: String, branch: Option<String>) -> Result<()>
+pub fn browse<R>(
+    gh: &Gh<R>,
+    account: Account,
+    repo: String,
+    branch: Option<String>,
+    path: String,
+) -> Result<()>
 where
     R: Runner + Clone + Send + 'static,
 {
     let mut dashboard = Dashboard::new(gh.clone());
     dashboard.app.account = Some(account.login);
-    dashboard.app.browser = Some(Browser::new(repo, branch, true));
+    let mut browser = Browser::new(repo, branch, true);
+    browser.path = path;
+    dashboard.app.browser = Some(browser);
     dashboard.load_entries();
     start(dashboard)
 }
@@ -142,6 +150,26 @@ where
             Action::Refresh => self.refresh(),
             Action::SwitchAccount => self.switch_account(terminal)?,
             Action::Browser(action) => self.browser_action(action, terminal)?,
+            Action::Search => {
+                let request = commands::search::Request {
+                    limit: LIST_LIMIT.min(50),
+                    ..commands::search::Request::default()
+                };
+                let result = suspended(terminal, "Search GitHub", Pause::No, || {
+                    commands::search::run(&self.gh, request)
+                })?;
+                match result {
+                    Ok(commands::search::Outcome::Browse { repo, path }) => {
+                        self.app.open_browser(repo, false);
+                        if let Some(browser) = self.app.browser.as_mut() {
+                            browser.path = path;
+                        }
+                        self.load_entries();
+                    }
+                    Ok(commands::search::Outcome::Done) => {}
+                    Err(err) => self.report_errors(Err(err)),
+                }
+            }
             Action::Sync => {
                 let title = format!("Sync {}", current_dir_label());
                 let result = suspended(terminal, &title, Pause::Yes, || {
@@ -696,50 +724,22 @@ fn pick_branch<R: Runner>(gh: &Gh<R>, repo: &str, current: &str) -> Result<Strin
         .prompt()?)
 }
 
-/// Shows text in `bat` (with syntax highlighting) or `less`, falling back to
-/// printing it. `name` gives the file type; `label` is shown as its title.
+/// Shows text in a pager (see [`crate::pager`]), pausing afterwards only
+/// when there is no pager and the text was simply printed.
 fn view_text(
     terminal: &mut DefaultTerminal,
     name: &str,
     label: &str,
     bytes: &[u8],
 ) -> Result<Result<()>> {
-    let dir = std::env::temp_dir().join(format!("super-git-view-{}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
-    let file = dir.join(name);
-    std::fs::write(&file, bytes)?;
-    let bat = ["bat", "batcat"].into_iter().find(|p| commands::on_path(p));
-    let mut command = match bat {
-        Some(bat) => {
-            let mut command = std::process::Command::new(bat);
-            command
-                .args(["--paging=always", "--file-name", label])
-                .arg(&file);
-            Some(command)
-        }
-        None if commands::on_path("less") => {
-            let mut command = std::process::Command::new("less");
-            command
-                .args(["-R", "-P", &format!("{label} (q to go back)")])
-                .arg(&file);
-            Some(command)
-        }
-        None => None,
-    };
-    let pause = if command.is_some() {
+    let pause = if crate::pager::available() {
         Pause::No
     } else {
         Pause::Yes
     };
     let result = suspended(terminal, label, pause, || {
-        if let Some(command) = command.as_mut() {
-            command.status().map(|_| ())
-        } else {
-            println!("{}", String::from_utf8_lossy(bytes));
-            Ok(())
-        }
+        crate::pager::show(name, label, bytes, None)
     })?;
-    let _ = std::fs::remove_dir_all(&dir);
     Ok(result.map_err(Error::from))
 }
 

@@ -53,6 +53,9 @@ pub enum Command {
     /// Work with issues.
     #[command(subcommand, visible_alias = "issues")]
     Issue(IssueCommand),
+    /// Search repositories, issues, pull requests or code on GitHub.
+    #[command(visible_alias = "find")]
+    Search(SearchArgs),
     /// Commit your changes, pull, and push: one step to get in sync with GitHub.
     Sync {
         /// Commit message; a suggestion is offered if omitted.
@@ -261,6 +264,85 @@ pub struct NewIssueArgs {
     /// Confirmation and dry-run options.
     #[command(flatten)]
     pub run: RunOptions,
+}
+
+/// `search`: pick what to search for, or name it.
+#[derive(Debug, Args)]
+pub struct SearchArgs {
+    /// What to search; asked for if omitted.
+    #[command(subcommand)]
+    pub kind: Option<SearchKind>,
+}
+
+/// What to search for.
+#[derive(Debug, Subcommand)]
+pub enum SearchKind {
+    /// Repositories, most-starred first.
+    #[command(visible_alias = "repo")]
+    Repos(SearchQuery),
+    /// Issues (and pull requests with --prs).
+    #[command(visible_alias = "issue")]
+    Issues {
+        /// The search.
+        #[command(flatten)]
+        query: SearchQuery,
+        /// Include pull requests.
+        #[arg(long)]
+        prs: bool,
+        /// Only open or only closed ones.
+        #[arg(short, long, value_enum)]
+        state: Option<SearchState>,
+    },
+    /// Pull requests.
+    #[command(visible_alias = "pr")]
+    Prs {
+        /// The search.
+        #[command(flatten)]
+        query: SearchQuery,
+        /// Only open or only closed ones.
+        #[arg(short, long, value_enum)]
+        state: Option<SearchState>,
+    },
+    /// Code.
+    Code(SearchQuery),
+}
+
+/// The words and filters of a search.
+#[derive(Debug, Args)]
+pub struct SearchQuery {
+    /// What to search for (several words are fine without quotes); asked for if omitted.
+    pub words: Vec<String>,
+    /// Only in this repository (OWNER/NAME).
+    #[arg(long = "in", value_name = "OWNER/NAME")]
+    pub in_repo: Option<String>,
+    /// Only in repositories of this user or organization.
+    #[arg(short, long)]
+    pub owner: Option<String>,
+    /// Only this language, e.g. rust.
+    #[arg(short, long)]
+    pub language: Option<String>,
+    /// How many results to fetch.
+    #[arg(short = 'L', long, default_value_t = 30)]
+    pub limit: u32,
+}
+
+/// Open or closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum SearchState {
+    /// Still open.
+    Open,
+    /// Closed (or merged).
+    Closed,
+}
+
+impl SearchState {
+    /// The value `gh search --state` expects.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Closed => "closed",
+        }
+    }
 }
 
 /// Release commands. Omit the tag to pick from a list.

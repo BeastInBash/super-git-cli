@@ -61,6 +61,26 @@ the git steps and asks once. A new branch is pushed with tracking set up, and yo
 offered a pull request for it. If the pull hits conflicts, it stops and explains how to
 finish. In the dashboard, press `s` from any section.
 
+Search all of GitHub:
+
+```sh
+super-git search                          # asks: repositories, issues & PRs, or code
+super-git search repos terminal ui -l rust
+super-git search issues crash --prs --in cli/cli --state open
+super-git search code "fn main" --language rust
+```
+
+Results appear in a list you can filter by typing. Pick one to act on it, then you're back
+at the results (Esc when done):
+
+- **Repositories:** browse files, clone, show the README, star, or open in the browser.
+- **Issues and PRs:** view with comments, comment, or open in the browser.
+- **Code:** view the file scrolled to the match (highlighted in `bat`), browse its folder,
+  or open it on GitHub.
+
+Inside a repository, issue and code searches ask whether to search just that repository
+or all of GitHub. In the dashboard, press `/` from any section.
+
 Issues:
 
 ```sh
@@ -169,6 +189,7 @@ While runs are queued or in progress, the Actions list refreshes itself every 10
 | `Enter` | Toggle the details pane (PR description, or a run's jobs and failed steps) |
 | `Tab`, number keys | Switch list (e.g. Open / Assigned to me / Created by me / Closed for issues) |
 | `r` | Refresh |
+| `/` | Search GitHub |
 | `s` | Sync: commit, pull and push this folder |
 | `a` | Switch GitHub account |
 | `?` | Help |

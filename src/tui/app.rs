@@ -146,6 +146,8 @@ pub enum Action {
     Sync,
     /// Something for the file browser to do.
     Browser(BrowserAction),
+    /// Search GitHub.
+    Search,
     /// Act on the pull request with this number.
     Pr(PrAction, u64),
     /// Act on the issue with this number.
@@ -605,6 +607,7 @@ impl App {
             KeyCode::Char('r') => return Action::Refresh,
             KeyCode::Char('a') => return Action::SwitchAccount,
             KeyCode::Char('s') => return Action::Sync,
+            KeyCode::Char('/') => return Action::Search,
             KeyCode::Char(c) => {
                 return match self.section {
                     Section::PullRequests => self.pr_key(c),
@@ -1041,6 +1044,12 @@ mod tests {
         app.open_browser("o/r".into(), true);
         press(&mut app, KeyCode::Char('q'));
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn slash_should_search() {
+        let mut app = loaded_app();
+        assert_eq!(press(&mut app, KeyCode::Char('/')), Action::Search);
     }
 
     #[test]
