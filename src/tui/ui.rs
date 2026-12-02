@@ -76,6 +76,7 @@ const LOCAL_KEYS: &[(&str, &str)] = &[
         "Fetch / pull / push (offers force or rebase if needed)",
     ),
     ("O", "Continue, abort or skip a merge or rebase"),
+    ("Status: e", "Change the remote's address (or add origin)"),
     (
         "Files: Space / a",
         "Stage or unstage (resolve conflicts) / all",
@@ -1149,7 +1150,18 @@ fn draw_input(
     placeholder: &str,
     focused: bool,
 ) {
-    let before: String = input.text().chars().take(input.cursor()).collect();
+    let prefix_width = Span::raw(prefix).width();
+    let room = usize::from(area.width)
+        .saturating_sub(prefix_width + 1)
+        .max(1);
+    // Scroll sideways so the cursor stays in view.
+    let chars: Vec<char> = input.text().chars().collect();
+    let cursor = input.cursor().min(chars.len());
+    let mut start = 0;
+    while Span::raw(chars[start..cursor].iter().collect::<String>()).width() > room {
+        start += 1;
+    }
+    let visible: String = chars[start..].iter().collect();
     let line = if input.text().is_empty() {
         Line::from(vec![
             Span::raw(prefix.to_owned()).fg(ACCENT),
@@ -1158,12 +1170,13 @@ fn draw_input(
     } else {
         Line::from(vec![
             Span::raw(prefix.to_owned()).fg(ACCENT),
-            Span::raw(input.text().to_owned()),
+            Span::raw(visible),
         ])
     };
     frame.render_widget(line, area);
     if focused {
-        let x = Span::raw(prefix).width() + Span::raw(before).width();
+        let before: String = chars[start..cursor].iter().collect();
+        let x = prefix_width + Span::raw(before).width();
         let x = area
             .x
             .saturating_add(u16::try_from(x).unwrap_or(u16::MAX))

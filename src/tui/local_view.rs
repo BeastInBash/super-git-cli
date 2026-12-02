@@ -319,6 +319,7 @@ impl LocalView {
             KeyCode::Char('O') => return self.operation_menu(),
             KeyCode::Char(c) => {
                 return match self.panel {
+                    Panel::Status if c == 'e' => self.edit_remote(),
                     Panel::Status => LocalKey::Unhandled,
                     Panel::Files => self.files_key(c),
                     Panel::Branches => self.branches_key(c),
@@ -571,6 +572,25 @@ impl LocalView {
             .is_some_and(|s| !s.remotes.is_empty())
     }
 
+    /// `e`: change a remote's address (or add `origin` if there is none).
+    pub fn edit_remote(&self) -> LocalKey {
+        let Some(snapshot) = &self.snapshot else {
+            return LocalKey::Done;
+        };
+        match snapshot.remotes.as_slice() {
+            [] => LocalKey::Ask(remote_dialog("origin", "", false)),
+            [only] => LocalKey::Ask(remote_dialog(&only.name, &only.url, true)),
+            many => LocalKey::Ask(Dialog::pick(
+                "Change which remote?",
+                many.iter()
+                    .map(|r| Choice::new(r.name.clone(), r.url.clone()))
+                    .collect(),
+                0,
+                Purpose::PickRemote(many.to_vec()),
+            )),
+        }
+    }
+
     /// Asks for a name to create the repository on GitHub with, the first
     /// step of publishing it.
     fn publish(&self) -> LocalKey {
@@ -647,6 +667,50 @@ impl LocalView {
     }
 }
 
+/// Asks for the address of remote `name`, starting from `url`.
+pub fn remote_dialog(name: &str, url: &str, exists: bool) -> Dialog {
+    let title = if exists {
+        format!("Change the address of {name}")
+    } else {
+        format!("Add remote {name}")
+    };
+    Dialog::input(
+        title,
+        url,
+        "e.g. https://github.com/OWNER/REPO.git or git@github.com:OWNER/REPO.git",
+        Purpose::SetRemote {
+            name: name.to_owned(),
+            exists,
+            push: None,
+        },
+    )
+}
+
+/// Sets remote `name` to `url` (adding it if it doesn't exist), then
+/// pushes `push` to it if given.
+pub fn set_remote_job(name: &str, url: &str, exists: bool, push: Option<&str>) -> GitJob {
+    let verb = if exists { "set-url" } else { "add" };
+    let mut steps = vec![vec![
+        "remote".to_owned(),
+        verb.to_owned(),
+        name.to_owned(),
+        url.to_owned(),
+    ]];
+    let success = match push {
+        Some(branch) => {
+            steps.push(vec![
+                "push".to_owned(),
+                "--set-upstream".to_owned(),
+                name.to_owned(),
+                branch.to_owned(),
+            ]);
+            format!("{name} is {url}; pushed {branch}")
+        }
+        None => format!("{name} is now {url}"),
+    };
+    GitJob::new(steps, success)
+}
+
 /// `git pull`, optionally saying how to combine diverged branches.
 pub fn pull(rebase: Option<bool>) -> GitJob {
     let mut args = vec!["pull", "--no-edit"];
@@ -675,6 +739,9 @@ pub fn job_for(purpose: &Purpose, answer: &Answer) -> Option<GitJob> {
     };
     Some(match purpose {
         Purpose::Init => GitJob::one(vec!["init"], "Created a git repository"),
+        Purpose::SetRemote { name, exists, push } => {
+            set_remote_job(name, text, *exists, push.as_deref())
+        }
         Purpose::Commit { all } => {
             let Answer::Commit { summary, body } = answer else {
                 return None;
@@ -955,9 +1022,51 @@ mod tests {
     fn push_with_a_remote_should_push() {
         let mut view = view(Vec::new());
         if let Some(snapshot) = view.snapshot.as_mut() {
-            snapshot.remotes.push("origin".into());
+            snapshot.remotes.push(crate::local::Remote {
+                name: "origin".into(),
+                url: "https://github.com/o/r.git".into(),
+            });
         }
         assert!(matches!(press(&mut view, 'P'), LocalKey::Run(_)));
+    }
+
+    #[test]
+    fn setting_a_new_origin_should_add_it_and_push() {
+        let job = job_for(
+            &Purpose::SetRemote {
+                name: "origin".into(),
+                exists: false,
+                push: Some("main".into()),
+            },
+            &Answer::Text("git@github.com:o/r.git".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            job.steps,
+            [
+                vec!["remote", "add", "origin", "git@github.com:o/r.git"],
+                vec!["push", "--set-upstream", "origin", "main"],
+            ]
+        );
+    }
+
+    #[test]
+    fn e_in_status_should_edit_the_only_remote() {
+        let mut view = view(Vec::new());
+        if let Some(snapshot) = view.snapshot.as_mut() {
+            snapshot.remotes.push(crate::local::Remote {
+                name: "origin".into(),
+                url: "https://github.com/o/r.git".into(),
+            });
+        }
+        press(&mut view, '1');
+        let LocalKey::Ask(dialog) = press(&mut view, 'e') else {
+            panic!("expected the remote dialog");
+        };
+        assert!(matches!(
+            dialog.purpose,
+            Purpose::SetRemote { exists: true, .. }
+        ));
     }
 
     #[test]

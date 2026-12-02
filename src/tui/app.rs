@@ -22,7 +22,7 @@ use crate::gh::repo::Visibility;
 use crate::gh::repo::{RepoFilter, Repository};
 use crate::gh::run::{Job, RunDetails, RunFilter, RunState, RunView, WorkflowRun};
 use crate::gh::{GhError, Repo};
-use crate::local::{FileStatus, Operation, Snapshot};
+use crate::local::{FileStatus, Operation, Remote, Snapshot};
 
 /// The dashboard's top-level areas.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -218,6 +218,20 @@ pub enum Purpose {
     NewRepoDescription(String, Visibility),
     /// New repository: what to start it with.
     NewRepoStart(Box<RepoDraft>),
+    /// Pick which remote to edit.
+    PickRemote(Vec<Remote>),
+    /// Where `origin` of a just-created repository should point: these
+    /// addresses (HTTPS, SSH), or another one typed.
+    OriginChoice(Vec<String>, Option<String>),
+    /// Set a remote's address to the text typed.
+    SetRemote {
+        /// The remote's name.
+        name: String,
+        /// Whether it exists already (set-url) or must be added.
+        exists: bool,
+        /// The branch to push to it afterwards, if any.
+        push: Option<String>,
+    },
     /// Commit everything, pull and push (`s`).
     SyncCommit,
     /// Pull and push (`s`, nothing to commit).
@@ -481,6 +495,14 @@ pub enum Message {
         number: u64,
         /// It, with its checks, or the failure.
         result: Box<Result<PullRequest, GhError>>,
+    },
+    /// A repository was created on GitHub (its address, or the error);
+    /// next, ask where `origin` should point, then push this branch.
+    RepoCreated {
+        /// The new repository's address, or the error.
+        result: Result<String, String>,
+        /// The branch to push once `origin` is set.
+        push: Option<String>,
     },
     /// A background task (clone, star, …) finished.
     Finished {
@@ -909,7 +931,8 @@ impl App {
             | Message::Accounts(_)
             | Message::Branches(_)
             | Message::Switched(_)
-            | Message::PrCreated(_) => None,
+            | Message::PrCreated(_)
+            | Message::RepoCreated { .. } => None,
             Message::Finished { result, .. } => {
                 match result {
                     Ok(text) => self.set_status(StatusKind::Success, text),

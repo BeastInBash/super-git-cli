@@ -351,7 +351,7 @@ pub(super) fn local_hint(local: &LocalView) -> &'static str {
     }
     match local.panel {
         Panel::Status => {
-            " 1-5/Tab panel · f fetch · p pull · P push · s sync · O merge/rebase menu · : gh · ! git · h/l section · ? help"
+            " 1-5/Tab panel · e edit remote · f fetch · p pull · P push · s sync · O merge/rebase menu · : gh · ! git · ? help"
         }
         Panel::Files => {
             " Space stage · a all · c commit · A amend · d discard · S stash · i ignore · Enter diff · p/P pull/push · : gh · ! git · ? help"

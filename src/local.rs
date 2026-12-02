@@ -132,8 +132,8 @@ impl Git {
             .map(|out| parse_stashes(&out))
             .unwrap_or_default();
         let remotes = self
-            .run(&["remote"])
-            .map(|out| out.lines().map(str::to_owned).collect())
+            .run(&["remote", "-v"])
+            .map(|out| parse_remotes(&out))
             .unwrap_or_default();
         Ok(Snapshot {
             status,
@@ -218,8 +218,8 @@ pub struct Snapshot {
     pub commits: Vec<Commit>,
     /// Stashed changes, newest first.
     pub stashes: Vec<Stash>,
-    /// The remotes' names (`origin`, …); empty until published.
-    pub remotes: Vec<String>,
+    /// The remotes (`origin`, …); empty until published.
+    pub remotes: Vec<Remote>,
 }
 
 /// The branch and working tree.
@@ -318,6 +318,42 @@ pub struct Commit {
     pub subject: String,
     /// Whether a remote has it.
     pub pushed: bool,
+}
+
+/// A remote repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Remote {
+    /// Its name, e.g. `origin`.
+    pub name: String,
+    /// Where it fetches from.
+    pub url: String,
+}
+
+/// Parses `git remote -v`: one remote per name, with its fetch URL.
+fn parse_remotes(out: &str) -> Vec<Remote> {
+    let mut remotes: Vec<Remote> = Vec::new();
+    for line in out.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(name), Some(url)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if !remotes.iter().any(|r| r.name == name) {
+            remotes.push(Remote {
+                name: name.to_owned(),
+                url: url.to_owned(),
+            });
+        }
+    }
+    remotes
+}
+
+/// The SSH form of a GitHub HTTPS address:
+/// `https://github.com/o/r` → `git@github.com:o/r.git`.
+pub fn ssh_url(https: &str) -> Option<String> {
+    let rest = https.strip_prefix("https://")?;
+    let (host, path) = rest.split_once('/')?;
+    let path = path.trim_end_matches('/').trim_end_matches(".git");
+    Some(format!("git@{host}:{path}.git"))
 }
 
 /// A stash entry.
@@ -456,6 +492,24 @@ pub fn age(then: i64, now: i64) -> String {
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn remotes_should_be_listed_once_each() {
+        let out = "origin\thttps://github.com/o/r.git (fetch)\norigin\thttps://github.com/o/r.git (push)\nup\tgit@x:y.git (fetch)\n";
+        let remotes = parse_remotes(out);
+        assert_eq!(remotes.len(), 2);
+        assert_eq!(remotes[0].url, "https://github.com/o/r.git");
+        assert_eq!(remotes[1].name, "up");
+    }
+
+    #[test]
+    fn ssh_url_should_come_from_the_https_one() {
+        assert_eq!(
+            ssh_url("https://github.com/o/r").as_deref(),
+            Some("git@github.com:o/r.git")
+        );
+        assert_eq!(ssh_url("git@x:y.git"), None);
+    }
 
     #[test]
     fn status_should_read_branch_tracking_and_files() {

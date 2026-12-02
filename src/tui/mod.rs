@@ -179,6 +179,7 @@ where
                     Message::Branches(result) => self.branches_arrived(result),
                     Message::Switched(result) => self.switched(result),
                     Message::PrCreated(result) => self.pr_created(result),
+                    Message::RepoCreated { result, push } => self.repo_created(result, push),
                     message => self.app.apply(message),
                 }
             }
@@ -857,6 +858,13 @@ where
             | Purpose::NewRepoVisibility(_)
             | Purpose::NewRepoDescription(..)
             | Purpose::NewRepoStart(_) => self.answer_new_repo(purpose, text, choice),
+            Purpose::PickRemote(remotes) => {
+                if let Some(remote) = choice.and_then(|i| remotes.get(i)) {
+                    self.app.dialog =
+                        Some(local_view::remote_dialog(&remote.name, &remote.url, true));
+                }
+            }
+            Purpose::OriginChoice(addresses, push) => self.origin_chosen(&addresses, push, choice),
             Purpose::PublishName
             | Purpose::PublishVisibility(_)
             | Purpose::PublishDescription(..) => self.answer_publish(purpose, text, choice),
@@ -1135,30 +1143,7 @@ where
             };
             return self.background(cmd, success, Some(Section::Repos));
         }
-        let Some(git) = self.app.local.git.clone() else {
-            return;
-        };
-        self.app.set_status(StatusKind::Info, format!("$ {cmd} …"));
-        let gh = self.gh.clone();
-        self.spawn_load(move || {
-            let result = gh
-                .capture(&cmd)
-                .map_err(|err| err.to_string())
-                .and_then(|out| {
-                    let url = out.trim().lines().last().unwrap_or_default().to_owned();
-                    if !url.starts_with("http") {
-                        return Err(format!("Created {name}, but gh didn't say where: {out}"));
-                    }
-                    git.run(&["remote", "add", "origin", &format!("{url}.git")])
-                        .map(|_| {
-                            format!("Created {url} and connected this folder (origin); P pushes")
-                        })
-                });
-            Message::Finished {
-                result,
-                reload: Some(Section::Local),
-            }
-        });
+        self.create_then_connect(&new, None);
     }
 
     /// Acts on the publish-to-GitHub questions.
@@ -1386,19 +1371,113 @@ where
 
     /// Creates the repository on GitHub, adds it as `origin` and pushes.
     fn publish(&mut self, name: &str, visibility: Visibility, description: String) {
-        let Some(root) = self.app.local.git.as_ref().map(|g| g.root.clone()) else {
-            return;
-        };
         let new = NewRepository {
             name: name.to_owned(),
             visibility,
             description,
-            contents: Contents::Publish {
-                source: root.to_string_lossy().into_owned(),
+            contents: Contents::Empty {
+                readme: false,
+                gitignore: None,
+                license: None,
+                clone: false,
             },
         };
-        let success = format!("Published {name} on GitHub");
-        self.background(repo::create(&new), success, Some(Section::Local));
+        let branch = self
+            .app
+            .local
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.status.branch.clone());
+        self.create_then_connect(&new, branch);
+    }
+
+    /// Creates an empty repository on GitHub; once it exists, asks where
+    /// `origin` should point and then pushes `push` there.
+    fn create_then_connect(&mut self, new: &NewRepository, push: Option<String>) {
+        let cmd = repo::create(new);
+        self.app.set_status(StatusKind::Info, format!("$ {cmd} …"));
+        let gh = self.gh.clone();
+        let name = new.name.clone();
+        self.spawn_load(move || {
+            let result = gh
+                .capture(&cmd)
+                .map_err(|err| err.to_string())
+                .and_then(|out| {
+                    let url = out
+                        .trim()
+                        .lines()
+                        .last()
+                        .unwrap_or_default()
+                        .trim()
+                        .to_owned();
+                    if url.starts_with("http") {
+                        Ok(url)
+                    } else {
+                        Err(format!("Created {name}, but gh didn't say where: {out}"))
+                    }
+                });
+            Message::RepoCreated { result, push }
+        });
+    }
+
+    /// Sets `origin` to the address picked (and pushes), or asks for
+    /// another one.
+    fn origin_chosen(&mut self, addresses: &[String], push: Option<String>, choice: Option<usize>) {
+        let exists = self.has_origin();
+        if let Some(url) = choice.and_then(|i| addresses.get(i)) {
+            let job = local_view::set_remote_job("origin", url, exists, push.as_deref());
+            self.run_git(job);
+            return;
+        }
+        let mut dialog = local_view::remote_dialog("origin", &addresses[0], exists);
+        dialog.purpose = Purpose::SetRemote {
+            name: "origin".to_owned(),
+            exists,
+            push,
+        };
+        self.app.dialog = Some(dialog);
+    }
+
+    /// Whether the local repository already has an `origin` remote.
+    fn has_origin(&self) -> bool {
+        self.app
+            .local
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.remotes.iter().any(|r| r.name == "origin"))
+    }
+
+    /// Asks where `origin` should point now that the repository exists.
+    fn repo_created(&mut self, result: std::result::Result<String, String>, push: Option<String>) {
+        let url = match result {
+            Ok(url) => url,
+            Err(err) => return self.app.set_status(StatusKind::Error, err),
+        };
+        self.load_repos();
+        let https = format!("{}.git", url.trim_end_matches(".git"));
+        let mut addresses = vec![https.clone()];
+        let mut choices = vec![Choice::new(https, "HTTPS: works with gh's login")];
+        if let Some(ssh) = crate::local::ssh_url(&url) {
+            addresses.push(ssh.clone());
+            choices.push(Choice::new(ssh, "SSH: needs an SSH key on GitHub"));
+        }
+        choices.push(Choice::new(
+            "Another address…",
+            "type the remote URL yourself",
+        ));
+        let what = if push.is_some() {
+            "then push"
+        } else {
+            "push later with P"
+        };
+        self.app
+            .set_status(StatusKind::Success, format!("Created {url}"));
+        self.app.dialog = Some(Dialog::pick(
+            format!("Set origin to ({what})"),
+            choices,
+            0,
+            Purpose::OriginChoice(addresses, push),
+        ));
     }
 
     fn ask_release_notes(&mut self, tag: String) {
