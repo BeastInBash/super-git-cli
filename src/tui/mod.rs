@@ -19,6 +19,7 @@ use ratatui::crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
 
 use crate::commands;
 use crate::error::{Error, Result};
+use crate::gh::auth::Account;
 use crate::gh::{Gh, Runner, pr};
 use app::{Action, App, Message, StatusKind};
 
@@ -32,12 +33,14 @@ const TICK: Duration = Duration::from_millis(100);
 ///
 /// # Errors
 /// Fails if the terminal cannot be used.
-pub fn run<R>(gh: &Gh<R>) -> Result<()>
+pub fn run<R>(gh: &Gh<R>, account: Account) -> Result<()>
 where
     R: Runner + Clone + Send + 'static,
 {
+    let mut dashboard = Dashboard::new(gh.clone());
+    dashboard.app.account = Some(account.login);
     let mut terminal = ratatui::init();
-    let result = Dashboard::new(gh.clone()).run(&mut terminal);
+    let result = dashboard.run(&mut terminal);
     ratatui::restore();
     result
 }
@@ -95,7 +98,9 @@ where
             }
             Action::Checkout(number) => {
                 let cmd = pr::checkout(number);
-                let result = suspended(terminal, &cmd.to_string(), || self.gh.run(&cmd))?;
+                let result = suspended(terminal, &format!("$ {cmd}"), Pause::Yes, || {
+                    self.gh.run(&cmd)
+                })?;
                 self.report(
                     result.map_err(Error::from),
                     format!("Checked out #{number}"),
@@ -103,18 +108,35 @@ where
             }
             Action::View(number) => {
                 let cmd = pr::view(number, false);
-                let result = suspended(terminal, &cmd.to_string(), || self.gh.run(&cmd))?;
+                let result = suspended(terminal, &format!("$ {cmd}"), Pause::Yes, || {
+                    self.gh.run(&cmd)
+                })?;
                 if let Err(err) = result {
                     self.app.set_status(StatusKind::Error, err.to_string());
                 }
             }
             Action::Merge(number) => {
                 let title = format!("Merging #{number}");
-                let result = suspended(terminal, &title, || {
+                let result = suspended(terminal, &title, Pause::Yes, || {
                     commands::pr::merge_number(&self.gh, number)
                 })?;
                 self.report(result, format!("Merge of #{number} finished"));
                 self.load_pull_requests();
+            }
+            Action::SwitchAccount => {
+                let result = suspended(terminal, "Switch GitHub account", Pause::No, || {
+                    commands::account::switch(&self.gh, None)
+                })?;
+                match result {
+                    Ok(account) => {
+                        let text = format!("Using {} on {}", account.login, account.host);
+                        self.app.set_status(StatusKind::Success, text);
+                        self.app.account = Some(account.login);
+                        self.load_repo();
+                        self.load_pull_requests();
+                    }
+                    Err(err) => self.report(Err(err), String::new()),
+                }
             }
         }
         Ok(())
@@ -150,19 +172,31 @@ where
     }
 }
 
-/// Hands the terminal to `f` (for `gh` output or prompts), waits for Enter,
-/// then restores the dashboard.
+/// Whether to wait for Enter before returning to the dashboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pause {
+    /// Wait, so the user can read `gh`'s output.
+    Yes,
+    /// Return at once, e.g. after a prompt whose answer is the result.
+    No,
+}
+
+/// Hands the terminal to `f` (for `gh` output or prompts), optionally waits
+/// for Enter, then restores the dashboard.
 fn suspended<T>(
     terminal: &mut DefaultTerminal,
     title: &str,
+    pause: Pause,
     f: impl FnOnce() -> T,
 ) -> io::Result<T> {
     ratatui::restore();
-    println!("\n  $ {title}\n");
+    println!("\n  {title}\n");
     let output = f();
-    print!("\n  Press Enter to return to super-git…");
-    io::stdout().flush()?;
-    io::stdin().lock().read_line(&mut String::new())?;
+    if pause == Pause::Yes {
+        print!("\n  Press Enter to return to super-git…");
+        io::stdout().flush()?;
+        io::stdin().lock().read_line(&mut String::new())?;
+    }
 
     enable_raw_mode()?;
     execute!(io::stdout(), EnterAlternateScreen)?;

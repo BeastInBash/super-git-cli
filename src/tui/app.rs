@@ -21,6 +21,8 @@ pub enum Action {
     OpenInBrowser(u64),
     /// Start the interactive merge flow.
     Merge(u64),
+    /// Choose another GitHub account.
+    SwitchAccount,
 }
 
 /// Results delivered by background workers.
@@ -70,6 +72,8 @@ pub enum Overlay {
 /// All dashboard state.
 #[derive(Debug, Default)]
 pub struct App {
+    /// The login of the GitHub account in use.
+    pub account: Option<String>,
     /// `OWNER/REPO`, once known.
     pub repo: Option<String>,
     /// The active PR filter.
@@ -159,6 +163,7 @@ impl App {
                 }
             }
             KeyCode::Char('r') => return Action::Refresh,
+            KeyCode::Char('a') => return Action::SwitchAccount,
             KeyCode::Char('c') => return selected.map_or(Action::None, Action::Checkout),
             KeyCode::Char('v') => return selected.map_or(Action::None, Action::View),
             KeyCode::Char('o') => return selected.map_or(Action::None, Action::OpenInBrowser),
@@ -281,6 +286,12 @@ mod tests {
     fn selecting_the_active_filter_should_not_refresh() {
         let mut app = loaded_app();
         assert_eq!(press(&mut app, KeyCode::Char('1')), Action::None);
+    }
+
+    #[test]
+    fn a_key_should_switch_account() {
+        let mut app = loaded_app();
+        assert_eq!(press(&mut app, KeyCode::Char('a')), Action::SwitchAccount);
     }
 
     #[test]

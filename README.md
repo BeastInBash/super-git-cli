@@ -28,7 +28,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1    # -Yes, -NoAuth
 ```
 
 The installer supports apt, dnf, yum, pacman, zypper, apk and Homebrew on Linux and macOS,
-and winget, scoop or Chocolatey on Windows. To update, `git pull` and run it again.
+and winget, scoop or Chocolatey on Windows. To update later, run `super-git --update`.
 To uninstall: `cargo uninstall super-git`.
 
 Already have Rust and `gh`? `cargo install --path .` works too. Then run
@@ -51,6 +51,25 @@ Anything you pass as a flag is not asked for, so the same commands work in scrip
 super-git pr new --title "Add login" --base main --reviewer alice,bob --draft --no-prompt --yes
 ```
 
+### Updating
+
+```sh
+super-git --update         # install the latest version from GitHub, if there is one
+super-git update --check   # only check
+```
+
+super-git compares the commit it was built from with `main` on GitHub, lists
+what is new, and reinstalls with `cargo install --git` after you confirm.
+
+### Multiple GitHub accounts
+
+If `gh` is logged in to more than one account, super-git asks which one to use
+before the dashboard or any `pr` command, with the active account preselected,
+and switches with `gh auth switch`. To skip the question, pass
+`--account LOGIN` (or set `SUPER_GIT_ACCOUNT`). Switch at any time with
+`super-git account [LOGIN]`, or press `a` in the dashboard. `super-git doctor`
+lists every account.
+
 `--dry-run` prints the `gh` command without running it. `-R OWNER/REPO` (or
 `GH_REPO`) targets another repository.
 
@@ -64,6 +83,7 @@ super-git pr new --title "Add login" --base main --reviewer alice,bob --draft --
 | `c` | Check out the branch |
 | `v` / `o` | View in the terminal / open in the browser |
 | `m` | Merge (asks for method and confirmation) |
+| `a` | Switch GitHub account |
 | `r` | Refresh |
 | `?` | Help |
 | `q`, `Esc` | Quit |

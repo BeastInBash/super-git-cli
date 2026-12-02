@@ -266,7 +266,7 @@ print_summary() {
     super-git doctor       ${DIM}# check your setup${RESET}
     super-git --help       ${DIM}# everything else${RESET}
 
-  ${DIM}Update: git pull && ./install.sh    Uninstall: cargo uninstall super-git${RESET}
+  ${DIM}Update: super-git --update    Uninstall: cargo uninstall super-git${RESET}
 
 EOF
 }

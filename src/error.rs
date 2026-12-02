@@ -21,6 +21,29 @@ pub enum Error {
     #[error("cancelled")]
     Cancelled,
 
+    /// `gh` has no logged-in accounts.
+    #[error("you are not logged in to GitHub; run `gh auth login`")]
+    NotLoggedIn,
+
+    /// `--account` named a login `gh` does not know.
+    #[error("no logged-in account named `{login}` (available: {available})")]
+    UnknownAccount {
+        /// The requested login.
+        login: String,
+        /// Comma-separated logins that are available.
+        available: String,
+    },
+
+    /// Updating needs Rust's `cargo`, which is not installed.
+    #[error(
+        "updating needs Rust's `cargo`, which was not found; run ./install.sh from a clone of the repository"
+    )]
+    CargoMissing,
+
+    /// `cargo install` failed while updating.
+    #[error("the update failed; see cargo's output above (your current version is unchanged)")]
+    UpdateFailed,
+
     /// There were no pull requests to choose from.
     #[error("no open pull requests found")]
     NoPullRequests,

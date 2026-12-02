@@ -164,6 +164,6 @@ Write-Host @'
     super-git doctor       # check your setup
     super-git --help       # everything else
 
-  Update: git pull; .\install.ps1    Uninstall: cargo uninstall super-git
+  Update: super-git --update    Uninstall: cargo uninstall super-git
 
 '@

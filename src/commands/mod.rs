@@ -1,7 +1,9 @@
 //! Non-TUI commands: one-shot actions that prompt for whatever is missing.
 
+pub mod account;
 pub mod doctor;
 pub mod pr;
+pub mod update;
 
 use inquire::Confirm;
 

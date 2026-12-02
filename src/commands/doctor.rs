@@ -1,6 +1,6 @@
 //! `super-git doctor`: checks the environment super-git depends on.
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::gh::{Gh, GhError, Runner};
 
 /// Prints a checklist of `gh` installation, login and repository detection.
@@ -12,12 +12,17 @@ pub fn run<R: Runner>(gh: &Gh<R>) -> Result<()> {
     let version = gh.version()?;
     println!("✓ {version}");
 
-    match gh.auth_status() {
-        Ok(_) => println!("✓ Logged in to GitHub"),
-        Err(err) => {
-            println!("✗ Not logged in; run `gh auth login`");
-            return Err(err.into());
-        }
+    let accounts = gh.accounts()?;
+    if accounts.is_empty() {
+        println!("✗ Not logged in; run `gh auth login`");
+        return Err(Error::NotLoggedIn);
+    }
+    for account in &accounts {
+        let mark = if account.is_valid() { "✓" } else { "✗" };
+        println!("{mark} Account {account}");
+    }
+    if accounts.len() > 1 {
+        println!("  Switch accounts with `super-git account`.");
     }
 
     match gh.repo() {

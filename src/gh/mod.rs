@@ -4,6 +4,7 @@
 //! installed `gh`, so authentication, enterprise hosts and `gh` config all
 //! keep working unchanged.
 
+pub mod auth;
 mod command;
 mod error;
 pub mod pr;
@@ -16,6 +17,7 @@ pub use command::GhCommand;
 pub use error::GhError;
 pub use runner::{Runner, SystemRunner};
 
+use auth::Account;
 use pr::{PrFilter, PullRequest};
 
 /// The repository `gh` resolved for the current directory (or `--repo`).
@@ -51,12 +53,25 @@ impl<R: Runner> Gh<R> {
         Ok(out.lines().next().unwrap_or_default().to_owned())
     }
 
-    /// Returns the output of `gh auth status`.
+    /// Lists every account `gh` is logged in with, on every host.
     ///
     /// # Errors
-    /// Fails if the user is not logged in.
-    pub fn auth_status(&self) -> Result<String, GhError> {
-        self.runner.capture(&GhCommand::new(["auth", "status"]))
+    /// Fails if `gh` fails or returns unexpected JSON.
+    pub fn accounts(&self) -> Result<Vec<Account>, GhError> {
+        let cmd = auth::status();
+        let out = self.runner.capture(&cmd)?;
+        auth::parse_accounts(&out).map_err(|source| GhError::Parse {
+            command: cmd.summary(),
+            source,
+        })
+    }
+
+    /// Makes `account` the active one for its host (`gh auth switch`).
+    ///
+    /// # Errors
+    /// Fails if `gh auth switch` fails.
+    pub fn switch_account(&self, account: &Account) -> Result<(), GhError> {
+        self.runner.capture(&auth::switch(account)).map(drop)
     }
 
     /// Resolves the target repository.
@@ -87,6 +102,14 @@ impl<R: Runner> Gh<R> {
     /// Fails if `gh` fails or returns unexpected JSON.
     pub fn pull_requests(&self, filter: PrFilter, limit: u32) -> Result<Vec<PullRequest>, GhError> {
         self.json(&pr::list(filter, limit))
+    }
+
+    /// Runs `cmd` and returns its stdout, for commands without a typed wrapper.
+    ///
+    /// # Errors
+    /// Fails if `gh` cannot be started or exits unsuccessfully.
+    pub fn capture(&self, cmd: &GhCommand) -> Result<String, GhError> {
+        self.runner.capture(cmd)
     }
 
     /// Runs `cmd` attached to the terminal, so the user sees `gh`'s own

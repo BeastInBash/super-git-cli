@@ -9,7 +9,7 @@ use super_git::cli::Cli;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    if cli.command.is_none() && !std::io::stdout().is_terminal() {
+    if cli.command.is_none() && !cli.update && !std::io::stdout().is_terminal() {
         eprintln!("error: the dashboard needs a terminal; try `super-git --help`");
         return ExitCode::FAILURE;
     }

@@ -23,6 +23,7 @@ const KEYS: &[(&str, &str)] = &[
     ("v", "View in terminal"),
     ("o", "Open in browser"),
     ("m", "Merge…"),
+    ("a", "Switch GitHub account"),
     ("r", "Refresh"),
     ("?", "Help"),
     ("q / Esc", "Quit"),
@@ -50,7 +51,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     draw_status(frame, status, app);
     frame.render_widget(
-        Line::from(" ↑↓ move · Enter details · c checkout · o browser · m merge · Tab list · ? help · q quit")
+        Line::from(" ↑↓ move · Enter details · c checkout · o browser · m merge · a account · Tab list · ? help · q quit")
             .dark_gray(),
         hints,
     );
@@ -64,6 +65,8 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         " super-git ".bold().fg(Color::Black).bg(ACCENT),
         Span::raw(" "),
         Span::raw(app.repo.as_deref().unwrap_or("…")).bold(),
+        Span::raw("  as ").dark_gray(),
+        Span::raw(app.account.as_deref().unwrap_or("…")).fg(ACCENT),
         Span::raw("   "),
     ];
     for (i, filter) in PrFilter::ALL.iter().enumerate() {

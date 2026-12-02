@@ -20,6 +20,20 @@ pub struct Cli {
     )]
     pub repo: Option<String>,
 
+    /// GitHub account to use; skips the account question when several are logged in.
+    #[arg(
+        short = 'a',
+        long,
+        global = true,
+        env = "SUPER_GIT_ACCOUNT",
+        value_name = "LOGIN"
+    )]
+    pub account: Option<String>,
+
+    /// Update super-git to the latest version from GitHub.
+    #[arg(long)]
+    pub update: bool,
+
     /// What to do; omit to open the dashboard.
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -33,8 +47,24 @@ pub enum Command {
     /// Work with pull requests.
     #[command(subcommand, visible_alias = "prs")]
     Pr(PrCommand),
+    /// Choose which logged-in GitHub account to use (`gh auth switch`).
+    #[command(visible_alias = "switch")]
+    Account {
+        /// Login to switch to; pick from a list if omitted.
+        login: Option<String>,
+    },
     /// Check that `gh` is installed, logged in and sees a repository.
     Doctor,
+    /// Update super-git to the latest version (same as `--update`).
+    #[command(visible_alias = "upgrade")]
+    Update {
+        /// Only report whether an update is available.
+        #[arg(short, long)]
+        check: bool,
+        /// Update without asking for confirmation.
+        #[arg(short, long)]
+        yes: bool,
+    },
 }
 
 /// Pull request commands. Anything you leave out is asked for interactively.
@@ -155,6 +185,12 @@ mod tests {
     fn no_arguments_should_mean_no_command() {
         let cli = Cli::try_parse_from(["super-git"]).unwrap();
         assert!(cli.command.is_none());
+    }
+
+    #[test]
+    fn update_flag_should_parse_without_a_command() {
+        let cli = Cli::try_parse_from(["super-git", "--update"]).unwrap();
+        assert!(cli.update && cli.command.is_none());
     }
 
     #[test]
