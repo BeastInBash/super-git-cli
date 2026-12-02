@@ -303,6 +303,10 @@ impl LocalView {
             KeyCode::Char('J') => self.preview.scroll += 3,
             KeyCode::Char('K') => self.preview.scroll = self.preview.scroll.saturating_sub(3),
             KeyCode::Enter | KeyCode::Char('v') => return LocalKey::ShowPreview,
+            KeyCode::Char('f' | 'p') if !self.has_remote() => {
+                return LocalKey::Notice("Not on GitHub yet: press P to publish it");
+            }
+            KeyCode::Char('P') if !self.has_remote() => return self.publish(),
             KeyCode::Char('f') => {
                 return LocalKey::Run(GitJob::one(vec!["fetch", "--all", "--prune"], "Fetched"));
             }
@@ -456,6 +460,7 @@ impl LocalView {
             'u' if !branch.upstream.is_empty() => {
                 LocalKey::Notice("This branch already has an upstream")
             }
+            'u' if !self.has_remote() => self.publish(),
             'u' => LocalKey::Run(GitJob::one(
                 vec!["push", "--set-upstream", "origin", &name],
                 format!("Pushed {name} and set its upstream"),
@@ -551,6 +556,31 @@ impl LocalView {
             choices,
             0,
             Purpose::Operation(op),
+        ))
+    }
+
+    /// Whether the repository has a remote to fetch from and push to.
+    pub fn has_remote(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|s| !s.remotes.is_empty())
+    }
+
+    /// Asks for a name to create the repository on GitHub with, the first
+    /// step of publishing it.
+    fn publish(&self) -> LocalKey {
+        if self.snapshot.is_none() {
+            return LocalKey::Done;
+        }
+        if self.commit_list().is_empty() {
+            return LocalKey::Notice("Commit something first (Files › c), then publish");
+        }
+        let name = self.git.as_ref().map(Git::name).unwrap_or_default();
+        LocalKey::Ask(Dialog::input(
+            "Publish to GitHub",
+            &name,
+            "The new repository's name, or ORG/NAME to create it in an organization",
+            Purpose::PublishName,
         ))
     }
 
@@ -883,6 +913,46 @@ mod tests {
             view.push(false).steps,
             [["push", "--set-upstream", "origin", "main"]]
         );
+    }
+
+    fn commit() -> Commit {
+        Commit {
+            hash: "abc123".into(),
+            short: "abc123".into(),
+            author: "me".into(),
+            date: 0,
+            refs: String::new(),
+            subject: "First".into(),
+            pushed: false,
+        }
+    }
+
+    #[test]
+    fn push_without_a_remote_should_offer_to_publish() {
+        let mut view = view(Vec::new());
+        if let Some(snapshot) = view.snapshot.as_mut() {
+            snapshot.commits.push(commit());
+        }
+        let LocalKey::Ask(dialog) = press(&mut view, 'P') else {
+            panic!("expected the publish dialog");
+        };
+        assert_eq!(dialog.purpose, Purpose::PublishName);
+        assert!(matches!(press(&mut view, 'p'), LocalKey::Notice(_)));
+    }
+
+    #[test]
+    fn publishing_without_commits_should_ask_for_a_commit_first() {
+        let mut view = view(Vec::new());
+        assert!(matches!(press(&mut view, 'P'), LocalKey::Notice(_)));
+    }
+
+    #[test]
+    fn push_with_a_remote_should_push() {
+        let mut view = view(Vec::new());
+        if let Some(snapshot) = view.snapshot.as_mut() {
+            snapshot.remotes.push("origin".into());
+        }
+        assert!(matches!(press(&mut view, 'P'), LocalKey::Run(_)));
     }
 
     #[test]

@@ -131,11 +131,16 @@ impl Git {
             .run(&["stash", "list", "--format=%gd%x1f%ct%x1f%gs"])
             .map(|out| parse_stashes(&out))
             .unwrap_or_default();
+        let remotes = self
+            .run(&["remote"])
+            .map(|out| out.lines().map(str::to_owned).collect())
+            .unwrap_or_default();
         Ok(Snapshot {
             status,
             branches,
             commits,
             stashes,
+            remotes,
         })
     }
 
@@ -213,6 +218,8 @@ pub struct Snapshot {
     pub commits: Vec<Commit>,
     /// Stashed changes, newest first.
     pub stashes: Vec<Stash>,
+    /// The remotes' names (`origin`, …); empty until published.
+    pub remotes: Vec<String>,
 }
 
 /// The branch and working tree.

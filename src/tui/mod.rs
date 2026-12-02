@@ -36,7 +36,7 @@ use crate::gh::contents;
 use crate::gh::issue::{self, CloseReason, NewIssue};
 use crate::gh::pr::{MergeMethod, ReviewKind};
 use crate::gh::release::{self, Download, NewRelease, Notes};
-use crate::gh::repo::{self, RepoFilter};
+use crate::gh::repo::{self, Contents, NewRepository, RepoFilter, Visibility};
 use crate::gh::run::{self, RunQuery, RunState, RunView};
 use crate::gh::search::{self as gh_search, CodeHit, IssueHit, Scope};
 use crate::gh::{Gh, GhCommand, GhError, Runner, pr};
@@ -839,7 +839,41 @@ where
                 };
                 self.run_git(self.sync_job(Some((summary, body))));
             }
+            Purpose::PublishName
+            | Purpose::PublishVisibility(_)
+            | Purpose::PublishDescription(..) => self.answer_publish(purpose, text, choice),
             _ => self.answer_github(purpose, text, choice),
+        }
+    }
+
+    /// Acts on the publish-to-GitHub questions.
+    fn answer_publish(&mut self, purpose: Purpose, text: String, choice: Option<usize>) {
+        match purpose {
+            Purpose::PublishName => {
+                let choices = Visibility::CHOICES
+                    .iter()
+                    .map(|v| Choice::new(v.to_string(), ""))
+                    .collect();
+                self.app.dialog = Some(Dialog::pick(
+                    format!("Publish {text}: who can see it?"),
+                    choices,
+                    0,
+                    Purpose::PublishVisibility(text),
+                ));
+            }
+            Purpose::PublishVisibility(name) => {
+                let Some(&visibility) = choice.and_then(|i| Visibility::CHOICES.get(i)) else {
+                    return;
+                };
+                self.app.dialog = Some(Dialog::input(
+                    format!("Publish {name}: description"),
+                    "",
+                    "Optional; Enter to skip",
+                    Purpose::PublishDescription(name, visibility),
+                ));
+            }
+            Purpose::PublishDescription(name, visibility) => self.publish(&name, visibility, text),
+            _ => {}
         }
     }
 
@@ -1030,6 +1064,23 @@ where
             }
             _ => {}
         }
+    }
+
+    /// Creates the repository on GitHub, adds it as `origin` and pushes.
+    fn publish(&mut self, name: &str, visibility: Visibility, description: String) {
+        let Some(root) = self.app.local.git.as_ref().map(|g| g.root.clone()) else {
+            return;
+        };
+        let new = NewRepository {
+            name: name.to_owned(),
+            visibility,
+            description,
+            contents: Contents::Publish {
+                source: root.to_string_lossy().into_owned(),
+            },
+        };
+        let success = format!("Published {name} on GitHub");
+        self.background(repo::create(&new), success, Some(Section::Local));
     }
 
     fn ask_release_notes(&mut self, tag: String) {
@@ -1348,7 +1399,13 @@ where
     /// Reloads `section`'s list.
     fn reload(&mut self, section: Section) {
         match section {
-            Section::Local => self.load_local(),
+            Section::Local => {
+                self.load_local();
+                // It may just have been published.
+                if self.app.repo.is_none() {
+                    self.load_repo();
+                }
+            }
             Section::PullRequests => self.load_pull_requests(),
             Section::Issues => self.load_issues(),
             Section::Actions => self.reload_runs(),

@@ -17,6 +17,7 @@ use crate::gh::issue::{Issue, IssueFilter};
 use crate::gh::pr::{MergeMethod, ReviewKind};
 use crate::gh::pr::{PrFilter, PullRequest};
 use crate::gh::release::{Release, ReleaseDetails};
+use crate::gh::repo::Visibility;
 use crate::gh::repo::{RepoFilter, Repository};
 use crate::gh::run::{Job, RunDetails, RunFilter, RunState, RunView, WorkflowRun};
 use crate::gh::{GhError, Repo};
@@ -202,6 +203,12 @@ pub enum Purpose {
     ForcePush,
     /// Pull diverged branches by merging or rebasing.
     PullHow,
+    /// Publish to GitHub: the name (`NAME` or `ORG/NAME`).
+    PublishName,
+    /// Publish to GitHub: who can see it, for this name.
+    PublishVisibility(String),
+    /// Publish to GitHub: the description, for this name and visibility.
+    PublishDescription(String, Visibility),
     /// Commit everything, pull and push (`s`).
     SyncCommit,
     /// Pull and push (`s`, nothing to commit).

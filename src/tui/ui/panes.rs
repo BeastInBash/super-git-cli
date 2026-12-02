@@ -6,7 +6,9 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table, Wrap};
 
-use super::{ACCENT, app_badge, draw_input, list_block, state_span, styled_table};
+use super::{
+    ACCENT, DELETED, MODIFIED, SUCCESS, app_badge, draw_input, list_block, state_span, styled_table,
+};
 use crate::local::{FileStatus, age};
 use crate::time;
 use crate::tui::app::App;
@@ -106,6 +108,9 @@ fn draw_status_panel(frame: &mut Frame, area: Rect, local: &LocalView) {
     ];
     match &status.upstream {
         _ if status.gone => spans.push(Span::raw("  upstream gone").red()),
+        None if snapshot.remotes.is_empty() => {
+            spans.push(Span::raw("  not on GitHub yet · P publish").yellow());
+        }
         None => spans.push(Span::raw("  not pushed yet").yellow()),
         Some(_) if status.ahead == 0 && status.behind == 0 => {
             spans.push(Span::raw("  ✓ in sync").dark_gray());
@@ -132,18 +137,28 @@ fn draw_status_panel(frame: &mut Frame, area: Rect, local: &LocalView) {
     frame.render_widget(Paragraph::new(Line::from(spans)).block(block), area);
 }
 
+/// The color for a change code: added green, modified blue, deleted red.
+fn change_color(code: char) -> Color {
+    match code {
+        'A' | '?' => SUCCESS,
+        'D' => DELETED,
+        _ => MODIFIED,
+    }
+}
+
+/// One column of a file's status code; staged changes are bold.
 fn code_span(code: char, staged: bool) -> Span<'static> {
-    let color = if staged { Color::Green } else { Color::Red };
-    Span::raw(code.to_string()).fg(color)
+    let span = Span::raw(code.to_string()).fg(change_color(code));
+    if staged { span.bold() } else { span }
 }
 
 fn file_row(file: &FileStatus) -> Row<'static> {
     let code = if file.is_conflict() {
         Line::from(format!("{}{}", file.staged, file.unstaged))
-            .fg(Color::Red)
+            .fg(DELETED)
             .bold()
     } else if file.is_untracked() {
-        Line::from("??").fg(Color::Red)
+        Line::from("??").fg(SUCCESS)
     } else {
         Line::from(vec![
             code_span(file.staged, true),
@@ -154,11 +169,16 @@ fn file_row(file: &FileStatus) -> Row<'static> {
         Some(from) => format!("{from} → {}", file.path),
         None => file.path.clone(),
     };
-    let path = if file.fully_staged() {
-        Line::from(path).fg(Color::Green)
+    // The path takes the color of its main change: the unstaged one if
+    // any, otherwise the staged one.
+    let color = if file.is_conflict() {
+        DELETED
+    } else if file.unstaged == ' ' {
+        change_color(file.staged)
     } else {
-        Line::from(path)
+        change_color(file.unstaged)
     };
+    let path = Line::from(path).fg(color);
     Row::new([Cell::from(code), Cell::from(path)])
 }
 

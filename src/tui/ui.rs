@@ -25,7 +25,17 @@ mod panes;
 
 /// The main color: borders, badge, banner, highlights (fixed RGB so
 /// terminal themes don't recolor it).
-const ACCENT: Color = Color::Rgb(122, 162, 247);
+const ACCENT: Color = Color::Rgb(255, 158, 100);
+
+/// The banner's shadow edges: a darker orange.
+const ACCENT_DIM: Color = Color::Rgb(160, 82, 38);
+
+/// Success, and added files.
+const SUCCESS: Color = Color::Rgb(158, 206, 106);
+/// Modified (and renamed) files.
+const MODIFIED: Color = Color::Rgb(122, 162, 247);
+/// Failures, and deleted files.
+const DELETED: Color = Color::Rgb(247, 118, 142);
 
 /// The selected tab's background.
 const TAB_ACTIVE: Color = ACCENT;
@@ -389,7 +399,7 @@ fn banner_span(text: String, solid: bool) -> Span<'static> {
     if solid {
         Span::raw(text).fg(ACCENT).bold()
     } else {
-        Span::raw(text).fg(Color::Indexed(24))
+        Span::raw(text).fg(ACCENT_DIM)
     }
 }
 
@@ -627,8 +637,8 @@ fn draw_pr_detail(frame: &mut Frame, area: Rect, pr: Option<&PullRequest>) {
 
 fn state_color(state: RunState) -> Color {
     match state {
-        RunState::Success => Color::Green,
-        RunState::Failure => Color::Red,
+        RunState::Success => SUCCESS,
+        RunState::Failure => DELETED,
         RunState::InProgress | RunState::Queued | RunState::ActionRequired => Color::Yellow,
         RunState::Cancelled | RunState::Skipped => Color::DarkGray,
     }
@@ -1533,8 +1543,8 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         Some(status) => {
             let color = match status.kind {
                 StatusKind::Info => Color::Gray,
-                StatusKind::Success => Color::Green,
-                StatusKind::Error => Color::Red,
+                StatusKind::Success => SUCCESS,
+                StatusKind::Error => DELETED,
             };
             Line::from(format!(" {}", status.text)).fg(color)
         }
