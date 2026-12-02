@@ -355,6 +355,30 @@ pub fn parse_licenses(output: &str) -> Vec<License> {
         .collect()
 }
 
+/// `OWNER/NAME` from `OWNER/NAME` or a GitHub URL (https or ssh, with or
+/// without `.git`), or `None` if it is neither.
+pub fn normalize(input: &str) -> Option<String> {
+    let input = input.trim().trim_end_matches('/');
+    let input = input.strip_suffix(".git").unwrap_or(input);
+    let path = [
+        "https://github.com/",
+        "http://github.com/",
+        "git@github.com:",
+        "github.com/",
+    ]
+    .iter()
+    .find_map(|prefix| input.strip_prefix(prefix))
+    .unwrap_or(input);
+    let mut parts = path.split('/');
+    let (owner, name) = (parts.next()?, parts.next()?);
+    let valid = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+    };
+    (valid(owner) && valid(name)).then(|| format!("{owner}/{name}"))
+}
+
 /// The part of `owner/name` after the slash.
 pub fn repo_name(name_with_owner: &str) -> &str {
     name_with_owner
@@ -395,6 +419,33 @@ fn compact_count(count: u64) -> String {
         0..1_000 => count.to_string(),
         1_000..10_000 => format!("{}.{}k", count / 1_000, count % 1_000 / 100),
         _ => format!("{}k", count / 1_000),
+    }
+}
+
+#[cfg(test)]
+mod normalize_tests {
+    use super::normalize;
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn url_should_become_owner_and_name() {
+        assert_eq!(
+            normalize("https://github.com/cli/cli/tree/trunk").as_deref(),
+            Some("cli/cli")
+        );
+    }
+
+    #[test]
+    fn ssh_url_should_drop_git_suffix() {
+        assert_eq!(
+            normalize("git@github.com:cli/cli.git").as_deref(),
+            Some("cli/cli")
+        );
+    }
+
+    #[test]
+    fn bare_name_should_be_rejected() {
+        assert_eq!(normalize("cli"), None);
     }
 }
 

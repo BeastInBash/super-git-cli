@@ -5,6 +5,7 @@
 //! (checkout, merge prompts, the pager) suspend the dashboard while they run.
 
 mod app;
+mod browser;
 mod ui;
 
 use std::io::{self, BufRead, Write};
@@ -21,6 +22,7 @@ use crate::cli::RunOptions;
 use crate::commands;
 use crate::error::{Error, Result};
 use crate::gh::auth::Account;
+use crate::gh::contents;
 use crate::gh::issue;
 use crate::gh::release;
 use crate::gh::repo::{self, RepoFilter};
@@ -30,6 +32,7 @@ use app::{
     Action, App, IssueAction, Message, PrAction, ReleaseAction, RepoAction, RunAction, Section,
     StatusKind,
 };
+use browser::{Browser, BrowserAction};
 
 /// How many PRs or runs the dashboard loads per list.
 const LIST_LIMIT: u32 = 100;
@@ -50,6 +53,31 @@ where
 {
     let mut dashboard = Dashboard::new(gh.clone());
     dashboard.app.account = Some(account.login);
+    dashboard.load_repo();
+    dashboard.refresh();
+    start(dashboard)
+}
+
+/// Opens the file browser on its own for `repo` (`OWNER/NAME`), at `branch`
+/// or the default branch. Quitting it exits.
+///
+/// # Errors
+/// Fails if the terminal cannot be used.
+pub fn browse<R>(gh: &Gh<R>, account: Account, repo: String, branch: Option<String>) -> Result<()>
+where
+    R: Runner + Clone + Send + 'static,
+{
+    let mut dashboard = Dashboard::new(gh.clone());
+    dashboard.app.account = Some(account.login);
+    dashboard.app.browser = Some(Browser::new(repo, branch, true));
+    dashboard.load_entries();
+    start(dashboard)
+}
+
+fn start<R>(dashboard: Dashboard<R>) -> Result<()>
+where
+    R: Runner + Clone + Send + 'static,
+{
     let mut terminal = ratatui::init();
     let result = dashboard.run(&mut terminal);
     ratatui::restore();
@@ -80,12 +108,15 @@ where
     }
 
     fn run(mut self, terminal: &mut DefaultTerminal) -> Result<()> {
-        self.load_repo();
-        self.refresh();
         while !self.app.should_quit {
             terminal.draw(|frame| ui::draw(frame, &mut self.app))?;
             while let Ok(message) = self.rx.try_recv() {
-                self.app.apply(message);
+                match message {
+                    Message::File { path, save, result } => {
+                        self.file_arrived(&path, save, result, terminal)?;
+                    }
+                    message => self.app.apply(message),
+                }
             }
             if event::poll(TICK)?
                 && let Event::Key(key) = event::read()?
@@ -110,6 +141,7 @@ where
             Action::None => {}
             Action::Refresh => self.refresh(),
             Action::SwitchAccount => self.switch_account(terminal)?,
+            Action::Browser(action) => self.browser_action(action, terminal)?,
             Action::Sync => {
                 let title = format!("Sync {}", current_dir_label());
                 let result = suspended(terminal, &title, Pause::Yes, || {
@@ -340,6 +372,103 @@ where
         Ok(())
     }
 
+    fn browser_action(
+        &mut self,
+        action: BrowserAction,
+        terminal: &mut DefaultTerminal,
+    ) -> Result<()> {
+        let Some(browser) = self.app.browser.as_ref() else {
+            return Ok(());
+        };
+        let repo = browser.repo.clone();
+        let branch = browser.branch.clone().unwrap_or_default();
+        match action {
+            BrowserAction::Load => self.load_entries(),
+            BrowserAction::View(_) | BrowserAction::Save(_) if branch.is_empty() => {
+                self.app.set_status(StatusKind::Info, "Still loading…");
+            }
+            BrowserAction::View(path) => self.load_file(repo, path, branch, false),
+            BrowserAction::Save(path) => self.load_file(repo, path, branch, true),
+            BrowserAction::Open(path) => {
+                self.open_in_browser(&contents::open_in_browser(&repo, &path, &branch));
+            }
+            BrowserAction::SwitchBranch => {
+                let result =
+                    suspended(terminal, &format!("Branches of {repo}"), Pause::No, || {
+                        pick_branch(&self.gh, &repo, &branch)
+                    })?;
+                match result {
+                    Ok(chosen) => {
+                        if let Some(browser) = self.app.browser.as_mut() {
+                            browser.set_branch(chosen);
+                        }
+                        self.load_entries();
+                    }
+                    Err(err) => self.report_errors(Err(err)),
+                }
+            }
+            BrowserAction::None | BrowserAction::Close | BrowserAction::Notice(_) => {}
+        }
+        Ok(())
+    }
+
+    /// Shows a fetched file in a pager, or saves it into the current folder.
+    fn file_arrived(
+        &mut self,
+        path: &str,
+        save: bool,
+        result: std::result::Result<Vec<u8>, crate::gh::GhError>,
+        terminal: &mut DefaultTerminal,
+    ) -> Result<()> {
+        let bytes = match result {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.app.set_status(StatusKind::Error, err.to_string());
+                return Ok(());
+            }
+        };
+        let name = path.rsplit('/').next().unwrap_or(path);
+        if save {
+            let dir = std::env::current_dir()?;
+            let target = dir.join(name);
+            let (kind, text) = if target.exists() {
+                (
+                    StatusKind::Error,
+                    format!(
+                        "{name} already exists in {}; not overwritten",
+                        dir.display()
+                    ),
+                )
+            } else {
+                match std::fs::write(&target, &bytes) {
+                    Ok(()) => (
+                        StatusKind::Success,
+                        format!("Saved {name} in {}", dir.display()),
+                    ),
+                    Err(err) => (StatusKind::Error, format!("Couldn't save {name}: {err}")),
+                }
+            };
+            self.app.set_status(kind, text);
+            return Ok(());
+        }
+        if contents::is_binary(&bytes) {
+            self.app.set_status(
+                StatusKind::Info,
+                format!("{name} is a binary file; press d to download it"),
+            );
+            return Ok(());
+        }
+        let label = match self.app.browser.as_ref() {
+            Some(browser) => format!("{}/{path}", browser.repo),
+            None => path.to_owned(),
+        };
+        let result = view_text(terminal, name, &label, &bytes)?;
+        // Clear "Opening …" now that the file has been shown.
+        self.app.status = None;
+        self.report_errors(result);
+        Ok(())
+    }
+
     fn switch_account(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         let result = suspended(terminal, "Switch GitHub account", Pause::No, || {
             commands::account::switch(&self.gh, None)
@@ -497,6 +626,48 @@ where
         });
     }
 
+    fn load_entries(&mut self) {
+        let Some(browser) = self.app.browser.as_mut() else {
+            return;
+        };
+        let request = browser.entries.start_loading();
+        let (repo, path, branch) = (
+            browser.repo.clone(),
+            browser.path.clone(),
+            browser.branch.clone(),
+        );
+        let gh = self.gh.clone();
+        self.spawn_load(move || {
+            let branch = match branch {
+                Some(branch) => Ok(branch),
+                None => gh.default_branch_of(&repo),
+            };
+            match branch {
+                Ok(branch) => Message::Entries {
+                    request,
+                    result: gh.contents(&repo, &path, &branch),
+                    branch: Some(branch),
+                },
+                Err(err) => Message::Entries {
+                    request,
+                    branch: None,
+                    result: Err(err),
+                },
+            }
+        });
+    }
+
+    fn load_file(&mut self, repo: String, path: String, branch: String, save: bool) {
+        let verb = if save { "Downloading" } else { "Opening" };
+        self.app
+            .set_status(StatusKind::Info, format!("{verb} {path}…"));
+        let gh = self.gh.clone();
+        self.spawn_load(move || {
+            let result = gh.file(&repo, &path, &branch);
+            Message::File { path, save, result }
+        });
+    }
+
     fn load_jobs(&self, run_id: u64) {
         let gh = self.gh.clone();
         self.spawn_load(move || Message::Jobs {
@@ -516,6 +687,62 @@ where
 }
 
 /// The folder super-git was started in, for messages.
+/// Lets the user choose one of `repo`'s branches, starting at `current`.
+fn pick_branch<R: Runner>(gh: &Gh<R>, repo: &str, current: &str) -> Result<String> {
+    let branches = gh.branches_of(repo)?;
+    let start = branches.iter().position(|b| b == current).unwrap_or(0);
+    Ok(inquire::Select::new("Browse branch:", branches)
+        .with_starting_cursor(start)
+        .prompt()?)
+}
+
+/// Shows text in `bat` (with syntax highlighting) or `less`, falling back to
+/// printing it. `name` gives the file type; `label` is shown as its title.
+fn view_text(
+    terminal: &mut DefaultTerminal,
+    name: &str,
+    label: &str,
+    bytes: &[u8],
+) -> Result<Result<()>> {
+    let dir = std::env::temp_dir().join(format!("super-git-view-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join(name);
+    std::fs::write(&file, bytes)?;
+    let bat = ["bat", "batcat"].into_iter().find(|p| commands::on_path(p));
+    let mut command = match bat {
+        Some(bat) => {
+            let mut command = std::process::Command::new(bat);
+            command
+                .args(["--paging=always", "--file-name", label])
+                .arg(&file);
+            Some(command)
+        }
+        None if commands::on_path("less") => {
+            let mut command = std::process::Command::new("less");
+            command
+                .args(["-R", "-P", &format!("{label} (q to go back)")])
+                .arg(&file);
+            Some(command)
+        }
+        None => None,
+    };
+    let pause = if command.is_some() {
+        Pause::No
+    } else {
+        Pause::Yes
+    };
+    let result = suspended(terminal, label, pause, || {
+        if let Some(command) = command.as_mut() {
+            command.status().map(|_| ())
+        } else {
+            println!("{}", String::from_utf8_lossy(bytes));
+            Ok(())
+        }
+    })?;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(result.map_err(Error::from))
+}
+
 fn current_dir_label() -> String {
     std::env::current_dir().map_or_else(
         |_| "the current folder".to_owned(),

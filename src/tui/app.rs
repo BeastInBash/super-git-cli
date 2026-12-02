@@ -3,6 +3,8 @@
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::TableState;
 
+use super::browser::{Browser, BrowserAction};
+use crate::gh::contents::Entry;
 use crate::gh::issue::{Issue, IssueFilter};
 use crate::gh::pr::{PrFilter, PullRequest};
 use crate::gh::release::{Release, ReleaseDetails};
@@ -142,6 +144,8 @@ pub enum Action {
     SwitchAccount,
     /// Commit, pull and push the repository in the current folder.
     Sync,
+    /// Something for the file browser to do.
+    Browser(BrowserAction),
     /// Act on the pull request with this number.
     Pr(PrAction, u64),
     /// Act on the issue with this number.
@@ -205,6 +209,24 @@ pub enum Message {
         /// The details or the failure.
         result: Box<Result<ReleaseDetails, GhError>>,
     },
+    /// A folder listing for the file browser finished loading.
+    Entries {
+        /// The id from [`ListView::start_loading`]; stale results are dropped.
+        request: u64,
+        /// The branch that was listed, once known.
+        branch: Option<String>,
+        /// The entries or the failure.
+        result: Result<Vec<Entry>, GhError>,
+    },
+    /// A file's contents arrived, to view or save (handled by the dashboard).
+    File {
+        /// The file's path in the repository.
+        path: String,
+        /// Save it into the current folder instead of viewing it.
+        save: bool,
+        /// The file's bytes or the failure.
+        result: Result<Vec<u8>, GhError>,
+    },
     /// A run's jobs finished loading.
     Jobs {
         /// The run the jobs belong to.
@@ -255,7 +277,7 @@ pub struct ListView<T> {
     pub loading: bool,
     /// Whether a load has ever finished.
     pub loaded: bool,
-    request: u64,
+    pub(super) request: u64,
 }
 
 impl<T> Default for ListView<T> {
@@ -285,7 +307,7 @@ impl<T> ListView<T> {
 
     /// Applies a finished load unless a newer one has started. Keeps the
     /// same item (by `key`) selected when it is still present.
-    fn finish<K: PartialEq>(
+    pub(super) fn finish<K: PartialEq>(
         &mut self,
         request: u64,
         result: Result<Vec<T>, GhError>,
@@ -310,18 +332,18 @@ impl<T> ListView<T> {
         }
     }
 
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.items.clear();
         self.table.select(None);
         self.loaded = false;
     }
 
-    fn select_index(&mut self, index: usize) {
+    pub(super) fn select_index(&mut self, index: usize) {
         let index = (!self.items.is_empty()).then(|| index.min(self.items.len() - 1));
         self.table.select(index);
     }
 
-    fn move_selection(&mut self, delta: isize) {
+    pub(super) fn move_selection(&mut self, delta: isize) {
         if self.items.is_empty() {
             return;
         }
@@ -379,6 +401,8 @@ pub struct App {
     pub repos: ListView<Repository>,
     /// Jobs of the selected run, when the detail pane shows them.
     pub jobs: Option<JobsView>,
+    /// The file browser, when open; it covers the sections.
+    pub browser: Option<Browser>,
     /// Whether the detail pane is open.
     pub show_detail: bool,
     /// Which overlay, if any, covers the dashboard.
@@ -419,6 +443,9 @@ impl App {
 
     /// Whether the visible section is loading.
     pub fn loading(&self) -> bool {
+        if let Some(browser) = &self.browser {
+            return browser.entries.loading;
+        }
         match self.section {
             Section::PullRequests => self.prs.loading,
             Section::Issues => self.issues.loading,
@@ -514,6 +541,16 @@ impl App {
                 }
                 None
             }
+            Message::Entries {
+                request,
+                branch,
+                result,
+            } => self
+                .browser
+                .as_mut()
+                .and_then(|browser| browser.finish(request, branch, result)),
+            // The dashboard handles files itself, since viewing one needs the terminal.
+            Message::File { .. } => None,
             Message::Jobs { run_id, result } => {
                 if let Some(view) = self.jobs.as_mut().filter(|v| v.run_id == run_id) {
                     view.jobs = Some(result.map_err(|err| err.to_string()));
@@ -546,6 +583,9 @@ impl App {
             // Any key closes the help overlay.
             self.overlay = Overlay::None;
             return Action::None;
+        }
+        if self.browser.is_some() {
+            return self.browser_key(key, after_g);
         }
         match key.code {
             KeyCode::Esc if self.show_detail => self.show_detail = false,
@@ -647,7 +687,49 @@ impl App {
         })
     }
 
-    fn repo_key(&self, key: char) -> Action {
+    /// Opens the file browser on `repo`'s default branch.
+    pub fn open_browser(&mut self, repo: String, standalone: bool) -> Action {
+        self.browser = Some(Browser::new(repo, None, standalone));
+        Action::Browser(BrowserAction::Load)
+    }
+
+    fn browser_key(&mut self, key: KeyEvent, after_g: bool) -> Action {
+        match key.code {
+            KeyCode::Char('?') => self.overlay = Overlay::Help,
+            KeyCode::Char('j') | KeyCode::Down => self.move_selection(1),
+            KeyCode::Char('k') | KeyCode::Up => self.move_selection(-1),
+            KeyCode::Char('g') if after_g => self.move_selection(isize::MIN),
+            KeyCode::Char('g') => self.pending_g = true,
+            KeyCode::Home => self.move_selection(isize::MIN),
+            KeyCode::Char('G') | KeyCode::End => self.move_selection(isize::MAX),
+            _ => {
+                let Some(browser) = self.browser.as_mut() else {
+                    return Action::None;
+                };
+                return match browser.handle_key(key) {
+                    BrowserAction::None => Action::None,
+                    BrowserAction::Close => {
+                        self.should_quit = browser.standalone;
+                        self.browser = None;
+                        Action::None
+                    }
+                    BrowserAction::Notice(text) => {
+                        self.set_status(StatusKind::Info, text);
+                        Action::None
+                    }
+                    action => Action::Browser(action),
+                };
+            }
+        }
+        Action::None
+    }
+
+    fn repo_key(&mut self, key: char) -> Action {
+        if key == 'f'
+            && let Some(repo) = self.selected_repo()
+        {
+            return self.open_browser(repo.name_with_owner.clone(), false);
+        }
         let action = match key {
             'c' => RepoAction::Clone,
             'v' => RepoAction::View,
@@ -743,6 +825,10 @@ impl App {
     }
 
     fn move_selection(&mut self, delta: isize) {
+        if let Some(browser) = self.browser.as_mut() {
+            browser.move_selection(delta);
+            return;
+        }
         match self.section {
             Section::PullRequests => self.prs.move_selection(delta),
             Section::Issues => self.issues.move_selection(delta),
@@ -926,6 +1012,35 @@ mod tests {
     fn a_key_should_switch_account() {
         let mut app = loaded_app();
         assert_eq!(press(&mut app, KeyCode::Char('a')), Action::SwitchAccount);
+    }
+
+    #[test]
+    fn f_should_open_the_browser_on_the_selected_repo() {
+        let mut app = repos_app();
+        assert_eq!(
+            press(&mut app, KeyCode::Char('f')),
+            Action::Browser(BrowserAction::Load)
+        );
+        assert_eq!(
+            app.browser.as_ref().map(|b| b.repo.as_str()),
+            Some("alice/super-git-cli")
+        );
+    }
+
+    #[test]
+    fn q_in_the_browser_should_return_to_the_dashboard() {
+        let mut app = repos_app();
+        press(&mut app, KeyCode::Char('f'));
+        press(&mut app, KeyCode::Char('q'));
+        assert!(app.browser.is_none() && !app.should_quit);
+    }
+
+    #[test]
+    fn q_in_a_standalone_browser_should_quit() {
+        let mut app = App::default();
+        app.open_browser("o/r".into(), true);
+        press(&mut app, KeyCode::Char('q'));
+        assert!(app.should_quit);
     }
 
     #[test]

@@ -98,12 +98,19 @@ super-git repo clone           # pick one of your repos, or search all of GitHub
 super-git repo fork [OWNER/NAME]   # fork the current repo (adds a remote) or another one
 super-git repo list [OWNER]    # -f all | sources | forks
 super-git repo view [OWNER/NAME] --web
+super-git repo browse [OWNER/NAME]   # browse folders and files on GitHub without cloning (-b BRANCH)
 ```
 
 `repo new` suggests a name from the folder, lets you pick an owner (you or one of your
 organizations), visibility and description, and when publishing offers a `.gitignore`
 template matching the project (Rust, Node, Go, Python, …) before the first commit.
 For an empty repository it can add a README, `.gitignore` and license, and clone it.
+
+`repo browse` opens a file browser with Vim keys: `l`/Enter opens a folder or shows a
+file (with syntax highlighting in `bat` if installed, otherwise `less`), `h` goes up,
+`d` downloads the file, `o` opens it on GitHub and `b` switches branch. It accepts
+`OWNER/NAME` or a GitHub URL; without one it browses the current repository. In the
+dashboard, press `f` on a repository.
 
 GitHub Actions:
 
@@ -170,6 +177,7 @@ While runs are queued or in progress, the Actions list refreshes itself every 10
 | Key | Pull requests | Issues | Actions | Releases | Repos |
 | --- | --- | --- | --- | --- | --- |
 | `c` | Check out the branch | Comment | | | Clone into the current folder |
+| `f` | | | | | Browse files and folders |
 | `m` | Merge (asks for method) | | | | |
 | `d` | Diff, in a pager | | | Download files or source code | |
 | `R` | Review: approve / request changes / comment | | | | |

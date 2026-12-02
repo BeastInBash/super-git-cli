@@ -6,6 +6,7 @@
 
 pub mod auth;
 mod command;
+pub mod contents;
 mod error;
 pub mod issue;
 pub mod pr;
@@ -91,6 +92,47 @@ impl<R: Runner> Gh<R> {
     /// Fails outside a GitHub repository when no `--repo` was given.
     pub fn repo(&self) -> Result<Repo, GhError> {
         self.json(&GhCommand::new(["api", "repos/{owner}/{repo}"]))
+    }
+
+    /// The default branch of `repo` (`OWNER/NAME`).
+    ///
+    /// # Errors
+    /// Fails if `gh` fails or returns unexpected JSON.
+    pub fn default_branch_of(&self, repo: &str) -> Result<String, GhError> {
+        let repo: Repo = self.json(&contents::repository(repo))?;
+        Ok(repo.default_branch)
+    }
+
+    /// The branches of `repo` (`OWNER/NAME`).
+    ///
+    /// # Errors
+    /// Fails if `gh api` fails.
+    pub fn branches_of(&self, repo: &str) -> Result<Vec<String>, GhError> {
+        Ok(lines(&self.runner.capture(&contents::branches(repo))?))
+    }
+
+    /// The files and folders in `path` of `repo` on `branch`, folders first.
+    ///
+    /// # Errors
+    /// Fails if `gh` fails or `path` is not a folder.
+    pub fn contents(
+        &self,
+        repo: &str,
+        path: &str,
+        branch: &str,
+    ) -> Result<Vec<contents::Entry>, GhError> {
+        let mut entries: Vec<contents::Entry> = self.json(&contents::list(repo, path, branch))?;
+        contents::sort_entries(&mut entries);
+        Ok(entries)
+    }
+
+    /// A file's raw bytes.
+    ///
+    /// # Errors
+    /// Fails if `gh` fails.
+    pub fn file(&self, repo: &str, path: &str, branch: &str) -> Result<Vec<u8>, GhError> {
+        self.runner
+            .capture_bytes(&contents::raw(repo, path, branch))
     }
 
     /// Lists the branches of the target repository.

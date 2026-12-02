@@ -62,28 +62,7 @@ pub fn run(cli: Cli) -> Result<()> {
             commands::account::choose_at_startup(&gh, account, is_interactive())?;
             release_command(&gh, command)
         }
-        Some(Command::Repo(command)) => {
-            commands::account::choose_at_startup(&gh, account, is_interactive())?;
-            match command {
-                RepoCommand::New(args) => commands::repo::new(&gh, args),
-                RepoCommand::Clone { repo, dir } => commands::repo::clone(&gh, repo, dir),
-                RepoCommand::Fork {
-                    repo,
-                    clone,
-                    no_clone,
-                    run,
-                } => {
-                    let clone = (clone || no_clone).then_some(clone);
-                    commands::repo::fork(&gh, repo, clone, run)
-                }
-                RepoCommand::List {
-                    owner,
-                    filter,
-                    limit,
-                } => commands::repo::list(&gh, owner.as_deref(), filter, limit),
-                RepoCommand::View { repo, web } => commands::repo::view(&gh, repo.as_deref(), web),
-            }
-        }
+        Some(Command::Repo(command)) => repo_command(&gh, account, command),
         Some(Command::Run(command)) => {
             commands::account::choose_at_startup(&gh, account, is_interactive())?;
             run_command(&gh, command)
@@ -131,6 +110,60 @@ pub fn run(cli: Cli) -> Result<()> {
             }
         }
     }
+}
+
+fn repo_command(gh: &Gh, account: Option<&str>, command: RepoCommand) -> Result<()> {
+    // The browser picks the account itself, after checking for a terminal.
+    if !matches!(command, RepoCommand::Browse { .. }) {
+        commands::account::choose_at_startup(gh, account, is_interactive())?;
+    }
+    match command {
+        RepoCommand::New(args) => commands::repo::new(gh, args),
+        RepoCommand::Clone { repo, dir } => commands::repo::clone(gh, repo, dir),
+        RepoCommand::Fork {
+            repo,
+            clone,
+            no_clone,
+            run,
+        } => {
+            let clone = (clone || no_clone).then_some(clone);
+            commands::repo::fork(gh, repo, clone, run)
+        }
+        RepoCommand::List {
+            owner,
+            filter,
+            limit,
+        } => commands::repo::list(gh, owner.as_deref(), filter, limit),
+        RepoCommand::View { repo, web } => commands::repo::view(gh, repo.as_deref(), web),
+        RepoCommand::Browse { repo, branch } => browse(gh, account, repo, branch),
+    }
+}
+
+/// Opens the file browser on `repo` (or the current repository).
+fn browse(
+    gh: &Gh,
+    account: Option<&str>,
+    repo: Option<String>,
+    branch: Option<String>,
+) -> Result<()> {
+    if !is_interactive() {
+        return Err(Error::CannotBrowse(
+            "the file browser needs an interactive terminal".into(),
+        ));
+    }
+    let account = commands::account::choose_at_startup(gh, account, true)?;
+    let repo = match repo {
+        Some(repo) => gh::repo::normalize(&repo).ok_or_else(|| {
+            Error::CannotBrowse(format!("`{repo}` is not OWNER/NAME or a GitHub URL"))
+        })?,
+        None => gh.repo().map(|r| r.full_name).map_err(|_| {
+            Error::CannotBrowse(
+                "this folder isn't a GitHub repository; pass one, e.g. `super-git repo browse cli/cli`"
+                    .into(),
+            )
+        })?,
+    };
+    tui::browse(gh, account, repo, branch)
 }
 
 fn issue_command(gh: &Gh, command: IssueCommand) -> Result<()> {

@@ -1,0 +1,7 @@
+[
+  {"name":"README.md","path":"README.md","type":"file","size":1200,"sha":"a","url":"u","html_url":"h","download_url":"d"},
+  {"name":"src","path":"src","type":"dir","size":0,"sha":"b"},
+  {"name":"Cargo.toml","path":"Cargo.toml","type":"file","size":900,"sha":"c"},
+  {"name":".github","path":".github","type":"dir","size":0,"sha":"d"},
+  {"name":"vendor","path":"vendor","type":"submodule","size":0,"sha":"e"}
+]

@@ -424,6 +424,15 @@ pub enum RepoCommand {
         #[arg(short, long)]
         web: bool,
     },
+    /// Browse a repository's folders and files on GitHub, without cloning it.
+    #[command(visible_aliases = ["files", "tree"])]
+    Browse {
+        /// OWNER/NAME or a GitHub URL; the current repository if omitted.
+        repo: Option<String>,
+        /// Branch to browse (default: the repository's default branch).
+        #[arg(short, long)]
+        branch: Option<String>,
+    },
 }
 
 /// Options for `repo new`.

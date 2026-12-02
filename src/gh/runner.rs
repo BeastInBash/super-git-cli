@@ -21,6 +21,15 @@ pub trait Runner {
     /// Returns an error if `gh` cannot be started or exits unsuccessfully.
     fn interactive(&self, cmd: &GhCommand) -> Result<(), GhError>;
 
+    /// Like [`Runner::capture`], but returns stdout's raw bytes, so binary
+    /// output (e.g. an image file) survives.
+    ///
+    /// # Errors
+    /// Returns an error if `gh` cannot be started or exits unsuccessfully.
+    fn capture_bytes(&self, cmd: &GhCommand) -> Result<Vec<u8>, GhError> {
+        self.capture(cmd).map(String::into_bytes)
+    }
+
     /// Starts `cmd` without waiting for it and with all output discarded,
     /// e.g. to open a browser tab.
     ///
@@ -74,6 +83,23 @@ impl Runner for SystemRunner {
             .map_err(|e| Self::spawn_error(cmd, e))?;
         if output.status.success() {
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        } else {
+            Err(GhError::Failed {
+                command: cmd.summary(),
+                code: output.status.code(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            })
+        }
+    }
+
+    fn capture_bytes(&self, cmd: &GhCommand) -> Result<Vec<u8>, GhError> {
+        let output = self
+            .command(cmd)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| Self::spawn_error(cmd, e))?;
+        if output.status.success() {
+            Ok(output.stdout)
         } else {
             Err(GhError::Failed {
                 command: cmd.summary(),

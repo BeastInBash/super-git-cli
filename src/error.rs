@@ -75,6 +75,10 @@ pub enum Error {
     #[error("sync stopped because of conflicts (see above)")]
     SyncConflict,
 
+    /// The file browser can't open; the message says why.
+    #[error("{0}")]
+    CannotBrowse(String),
+
     /// A picker had nothing to offer, e.g. no open pull requests.
     #[error("no {0} found")]
     NothingToPick(&'static str),

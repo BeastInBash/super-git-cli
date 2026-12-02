@@ -8,6 +8,8 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, Wrap};
 
 use super::app::{App, JobsView, Overlay, ReleaseDetailsView, Section, StatusKind};
+use super::browser::Browser;
+use crate::gh::contents::EntryKind;
 use crate::gh::issue::{Issue, IssueFilter};
 use crate::gh::pr::{PrFilter, PullRequest};
 use crate::gh::release::{Release, ReleaseKind, human_size};
@@ -59,7 +61,21 @@ const RELEASE_KEYS: &[(&str, &str)] = &[
     ("o", "Open in browser"),
 ];
 
+const BROWSER_KEYS: &[(&str, &str)] = &[
+    ("j / k", "Move down / up"),
+    ("gg / G", "First / last"),
+    ("Ctrl-d / Ctrl-u", "Half a page down / up"),
+    ("l / Enter", "Open folder, or view file (bat or less)"),
+    ("h / Backspace", "Up one folder"),
+    ("d", "Download file into the current folder"),
+    ("o", "Open on GitHub"),
+    ("b", "Switch branch"),
+    ("r", "Reload"),
+    ("q / Esc", "Close the browser"),
+];
+
 const REPO_KEYS: &[(&str, &str)] = &[
+    ("f", "Browse files and folders"),
     ("c", "Clone into the current folder"),
     ("v", "View README in terminal"),
     ("o", "Open in browser"),
@@ -84,6 +100,17 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     ])
     .areas(frame.area());
 
+    if let Some(browser) = app.browser.as_mut() {
+        draw_browser_header(frame, header, browser);
+        draw_browser(frame, body, browser);
+        draw_status(frame, status, app);
+        let hint = " j/k move · l open · h up · d download · o GitHub · b branch · r reload · ? help · q close";
+        frame.render_widget(Line::from(hint).dark_gray(), hints);
+        if app.overlay == Overlay::Help {
+            draw_key_help(frame, " File browser keys ", BROWSER_KEYS, &[]);
+        }
+        return;
+    }
     draw_header(frame, header, app);
     let (list, detail) = if app.show_detail {
         let [list, detail] =
@@ -145,7 +172,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             " h/l section · j/k move · Enter notes & files · v view · d download · n new · x delete · o browser · s sync · ? help · q quit"
         }
         Section::Repos => {
-            " h/l section · j/k move · Enter details · c clone · v readme · o browser · Tab list · a account · s sync · ? help · q quit"
+            " h/l section · j/k move · Enter details · f files · c clone · v readme · o browser · Tab list · s sync · ? help · q quit"
         }
     };
     frame.render_widget(Line::from(hint).dark_gray(), hints);
@@ -709,6 +736,55 @@ fn short_ref(target: &str) -> &str {
     if is_sha { &target[..7] } else { target }
 }
 
+fn draw_browser_header(frame: &mut Frame, area: Rect, browser: &Browser) {
+    let branch = browser.branch.as_deref().unwrap_or("…");
+    let line = Line::from(vec![
+        " super-git ".bold().fg(Color::Black).bg(ACCENT),
+        Span::raw(" "),
+        Span::raw(browser.location()).bold(),
+        Span::raw("  on ").dark_gray(),
+        Span::raw(branch.to_owned()).magenta(),
+    ]);
+    frame.render_widget(line, area);
+}
+
+fn draw_browser(frame: &mut Frame, area: Rect, browser: &mut Browser) {
+    let block = list_block(format!(" Files ({}) ", browser.entries.items.len()));
+    if browser.entries.items.is_empty() {
+        draw_empty(
+            frame,
+            area,
+            block,
+            browser.entries.loading,
+            "This folder is empty.",
+        );
+        return;
+    }
+    let rows = browser.entries.items.iter().map(|entry| {
+        let (name, size) = match entry.kind {
+            EntryKind::Dir => (
+                Span::raw(format!("▸ {}/", entry.name)).fg(ACCENT).bold(),
+                String::new(),
+            ),
+            EntryKind::Submodule => (
+                Span::raw(format!("◆ {}", entry.name)).magenta(),
+                "submodule".to_owned(),
+            ),
+            EntryKind::Symlink => (
+                Span::raw(format!("↪ {}", entry.name)).cyan(),
+                "link".to_owned(),
+            ),
+            EntryKind::File => (
+                Span::raw(format!("  {}", entry.name)),
+                human_size(entry.size),
+            ),
+        };
+        Row::new([Cell::from(name), Cell::from(size).dark_gray()])
+    });
+    let table = Table::new(rows, [Constraint::Fill(1), Constraint::Length(10)]);
+    frame.render_stateful_widget(styled_table(table, block), area, &mut browser.entries.table);
+}
+
 fn draw_repo_list(frame: &mut Frame, area: Rect, app: &mut App) {
     let block = list_block(format!(" Repositories ({}) ", app.repos.items.len()));
     if app.repos.items.is_empty() {
@@ -831,9 +907,20 @@ fn draw_help(frame: &mut Frame, section: Section) {
         Section::Releases => (" Release keys ", RELEASE_KEYS),
         Section::Repos => (" Repository keys ", REPO_KEYS),
     };
-    let mut lines: Vec<Line> = section_keys.iter().map(key_line).collect();
-    lines.push(Line::default());
-    lines.extend(COMMON_KEYS.iter().map(key_line));
+    draw_key_help(frame, title, section_keys, COMMON_KEYS);
+}
+
+fn draw_key_help(
+    frame: &mut Frame,
+    title: &str,
+    keys: &[(&str, &'static str)],
+    common: &[(&str, &'static str)],
+) {
+    let mut lines: Vec<Line> = keys.iter().map(key_line).collect();
+    if !common.is_empty() {
+        lines.push(Line::default());
+        lines.extend(common.iter().map(key_line));
+    }
     lines.push(Line::default());
     lines.push(Line::from(" Press any key to close").dark_gray());
 
