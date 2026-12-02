@@ -18,7 +18,9 @@ pub use error::{Error, Result};
 
 use std::io::IsTerminal;
 
-use cli::{Cli, Command, IssueCommand, PrCommand, RepoCommand, RunCommand, WorkflowCommand};
+use cli::{
+    Cli, Command, IssueCommand, PrCommand, ReleaseCommand, RepoCommand, RunCommand, WorkflowCommand,
+};
 use gh::pr::ReviewKind;
 use gh::run::{RunQuery, RunView};
 use gh::{Gh, SystemRunner};
@@ -51,6 +53,10 @@ pub fn run(cli: Cli) -> Result<()> {
         Some(Command::Issue(command)) => {
             commands::account::choose_at_startup(&gh, account, is_interactive())?;
             issue_command(&gh, command)
+        }
+        Some(Command::Release(command)) => {
+            commands::account::choose_at_startup(&gh, account, is_interactive())?;
+            release_command(&gh, command)
         }
         Some(Command::Repo(command)) => {
             commands::account::choose_at_startup(&gh, account, is_interactive())?;
@@ -141,6 +147,39 @@ fn issue_command(gh: &Gh, command: IssueCommand) -> Result<()> {
             run,
         } => issue::close(gh, number, reason, comment, run),
         IssueCommand::Reopen { number, run } => issue::reopen(gh, number, run),
+    }
+}
+
+fn release_command(gh: &Gh, command: ReleaseCommand) -> Result<()> {
+    use commands::release;
+    use gh::release::Download;
+    match command {
+        ReleaseCommand::List { limit } => release::list(gh, limit),
+        ReleaseCommand::New(args) => release::new(gh, args),
+        ReleaseCommand::View { tag, web } => release::view(gh, tag, web),
+        ReleaseCommand::Download {
+            tag,
+            patterns,
+            all,
+            source,
+            dir,
+        } => {
+            let what = match source {
+                Some(format) => Some(Download::Source(format.as_str())),
+                None if all || !patterns.is_empty() => Some(Download::Assets(patterns)),
+                None => None,
+            };
+            release::download(gh, tag, what, dir)
+        }
+        ReleaseCommand::Delete {
+            tag,
+            cleanup_tag,
+            keep_tag,
+            run,
+        } => {
+            let cleanup = (cleanup_tag || keep_tag).then_some(cleanup_tag);
+            release::delete(gh, tag, cleanup, run)
+        }
     }
 }
 

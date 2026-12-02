@@ -1,0 +1,6 @@
+[
+  {"createdAt":"2026-12-01T09:00:00Z","isDraft":true,"isLatest":false,"isPrerelease":false,"name":"","publishedAt":null,"tagName":"v1.3.0"},
+  {"createdAt":"2026-11-28T09:00:00Z","isDraft":false,"isLatest":false,"isPrerelease":true,"name":"v1.3.0-rc.1","publishedAt":"2026-11-28T10:00:00Z","tagName":"v1.3.0-rc.1"},
+  {"createdAt":"2026-11-20T09:00:00Z","isDraft":false,"isLatest":true,"isPrerelease":false,"name":"Faster sync","publishedAt":"2026-11-20T10:00:00Z","tagName":"v1.2.0"},
+  {"createdAt":"2026-10-01T09:00:00Z","isDraft":false,"isLatest":false,"isPrerelease":false,"name":"v1.1.0","publishedAt":"2026-10-01T10:00:00Z","tagName":"v1.1.0"}
+]

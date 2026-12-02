@@ -5,6 +5,7 @@ use ratatui::widgets::TableState;
 
 use crate::gh::issue::{Issue, IssueFilter};
 use crate::gh::pr::{PrFilter, PullRequest};
+use crate::gh::release::{Release, ReleaseDetails};
 use crate::gh::repo::{RepoFilter, Repository};
 use crate::gh::run::{Job, RunFilter, RunState, RunView, WorkflowRun};
 use crate::gh::{GhError, Repo};
@@ -19,13 +20,21 @@ pub enum Section {
     Issues,
     /// GitHub Actions workflow runs.
     Actions,
+    /// Releases.
+    Releases,
     /// Your repositories.
     Repos,
 }
 
 impl Section {
     /// Every section, in tab order.
-    pub const ALL: [Self; 4] = [Self::PullRequests, Self::Issues, Self::Actions, Self::Repos];
+    pub const ALL: [Self; 5] = [
+        Self::PullRequests,
+        Self::Issues,
+        Self::Actions,
+        Self::Releases,
+        Self::Repos,
+    ];
 
     /// The tab label.
     pub fn label(self) -> &'static str {
@@ -33,6 +42,7 @@ impl Section {
             Self::PullRequests => "Pull requests",
             Self::Issues => "Issues",
             Self::Actions => "Actions",
+            Self::Releases => "Releases",
             Self::Repos => "Repos",
         }
     }
@@ -97,6 +107,19 @@ pub enum IssueAction {
     Reopen,
 }
 
+/// What to do with a release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseAction {
+    /// Show it in the terminal.
+    View,
+    /// Open it in the browser.
+    Open,
+    /// Download its files or source code.
+    Download,
+    /// Delete it (asks first, defaulting to no).
+    Delete,
+}
+
 /// What to do with a repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepoAction {
@@ -125,6 +148,10 @@ pub enum Action {
     NewIssue,
     /// Act on the workflow run with this id.
     Run(RunAction, u64),
+    /// Act on the release with this tag.
+    Release(ReleaseAction, String),
+    /// Create a release.
+    NewRelease,
     /// Act on the repository with this `OWNER/NAME`.
     Repo(RepoAction, String),
 }
@@ -161,6 +188,20 @@ pub enum Message {
         request: u64,
         /// The loaded repositories or the failure.
         result: Result<Vec<Repository>, GhError>,
+    },
+    /// A release list finished loading.
+    Releases {
+        /// The id from [`ListView::start_loading`]; stale results are dropped.
+        request: u64,
+        /// The loaded releases or the failure.
+        result: Result<Vec<Release>, GhError>,
+    },
+    /// A release's notes and files finished loading.
+    ReleaseDetails {
+        /// The release's tag.
+        tag: String,
+        /// The details or the failure.
+        result: Box<Result<ReleaseDetails, GhError>>,
     },
     /// A run's jobs finished loading.
     Jobs {
@@ -296,6 +337,15 @@ pub struct JobsView {
     pub jobs: Option<Result<Vec<Job>, String>>,
 }
 
+/// The notes and files shown in the Releases detail pane.
+#[derive(Debug)]
+pub struct ReleaseDetailsView {
+    /// The release they belong to.
+    pub tag: String,
+    /// `None` while loading, then the details or an error message.
+    pub details: Option<Result<ReleaseDetails, String>>,
+}
+
 /// All dashboard state.
 #[derive(Debug, Default)]
 pub struct App {
@@ -317,6 +367,10 @@ pub struct App {
     pub run_filter: RunFilter,
     /// Workflow runs for the active filter.
     pub runs: ListView<WorkflowRun>,
+    /// Releases, newest first.
+    pub releases: ListView<Release>,
+    /// Notes and files of the selected release, when the detail pane shows them.
+    pub release_details: Option<ReleaseDetailsView>,
     /// The active repository filter.
     pub repo_filter: RepoFilter,
     /// Your repositories for the active filter.
@@ -351,6 +405,11 @@ impl App {
         self.runs.selected()
     }
 
+    /// The selected release.
+    pub fn selected_release(&self) -> Option<&Release> {
+        self.releases.selected()
+    }
+
     /// The selected repository.
     pub fn selected_repo(&self) -> Option<&Repository> {
         self.repos.selected()
@@ -362,6 +421,7 @@ impl App {
             Section::PullRequests => self.prs.loading,
             Section::Issues => self.issues.loading,
             Section::Actions => self.runs.loading,
+            Section::Releases => self.releases.loading,
             Section::Repos => self.repos.loading,
         }
     }
@@ -387,6 +447,31 @@ impl App {
         }
         self.jobs = Some(JobsView { run_id, jobs: None });
         Some(run_id)
+    }
+
+    /// The release whose details the detail pane should show, if it is open.
+    pub fn release_needing_details(&self) -> Option<String> {
+        (self.section == Section::Releases && self.show_detail)
+            .then(|| self.selected_release().map(|r| r.tag_name.clone()))
+            .flatten()
+    }
+
+    /// Returns the release whose details must be fetched because the
+    /// selection changed, marking them as loading. `None` if they are current.
+    pub fn release_details_to_load(&mut self) -> Option<String> {
+        let tag = self.release_needing_details()?;
+        if self
+            .release_details
+            .as_ref()
+            .is_some_and(|view| view.tag == tag)
+        {
+            return None;
+        }
+        self.release_details = Some(ReleaseDetailsView {
+            tag: tag.clone(),
+            details: None,
+        });
+        Some(tag)
     }
 
     /// Sets the status-bar message.
@@ -417,6 +502,16 @@ impl App {
             Message::Repos { request, result } => self
                 .repos
                 .finish(request, result, |repo| repo.name_with_owner.clone()),
+            Message::Releases { request, result } => {
+                self.releases
+                    .finish(request, result, |release| release.tag_name.clone())
+            }
+            Message::ReleaseDetails { tag, result } => {
+                if let Some(view) = self.release_details.as_mut().filter(|v| v.tag == tag) {
+                    view.details = Some((*result).map_err(|err| err.to_string()));
+                }
+                None
+            }
             Message::Jobs { run_id, result } => {
                 if let Some(view) = self.jobs.as_mut().filter(|v| v.run_id == run_id) {
                     view.jobs = Some(result.map_err(|err| err.to_string()));
@@ -472,6 +567,7 @@ impl App {
                     Section::PullRequests => self.pr_key(c),
                     Section::Issues => self.issue_key(c),
                     Section::Actions => self.run_key(c),
+                    Section::Releases => self.release_key(c),
                     Section::Repos => self.repo_key(c),
                 };
             }
@@ -532,6 +628,22 @@ impl App {
         Action::Run(action, run.database_id)
     }
 
+    fn release_key(&self, key: char) -> Action {
+        if key == 'n' {
+            return Action::NewRelease;
+        }
+        let action = match key {
+            'v' => ReleaseAction::View,
+            'o' => ReleaseAction::Open,
+            'd' => ReleaseAction::Download,
+            'x' => ReleaseAction::Delete,
+            _ => return Action::None,
+        };
+        self.selected_release().map_or(Action::None, |release| {
+            Action::Release(action, release.tag_name.clone())
+        })
+    }
+
     fn repo_key(&self, key: char) -> Action {
         let action = match key {
             'c' => RepoAction::Clone,
@@ -553,6 +665,7 @@ impl App {
             Section::PullRequests => self.prs.loaded || self.prs.loading,
             Section::Issues => self.issues.loaded || self.issues.loading,
             Section::Actions => self.runs.loaded || self.runs.loading,
+            Section::Releases => self.releases.loaded || self.releases.loading,
             Section::Repos => self.repos.loaded || self.repos.loading,
         };
         if list_loaded {
@@ -567,6 +680,7 @@ impl App {
             Section::PullRequests => self.set_pr_filter(self.pr_filter.next()),
             Section::Issues => self.set_issue_filter(self.issue_filter.next()),
             Section::Actions => self.set_run_filter(self.run_filter.next()),
+            Section::Releases => Action::None,
             Section::Repos => self.set_repo_filter(self.repo_filter.next()),
         }
     }
@@ -582,6 +696,7 @@ impl App {
             Section::Actions => RunFilter::ALL
                 .get(index)
                 .map_or(Action::None, |&f| self.set_run_filter(f)),
+            Section::Releases => Action::None,
             Section::Repos => RepoFilter::ALL
                 .get(index)
                 .map_or(Action::None, |&f| self.set_repo_filter(f)),
@@ -629,6 +744,7 @@ impl App {
             Section::PullRequests => self.prs.move_selection(delta),
             Section::Issues => self.issues.move_selection(delta),
             Section::Actions => self.runs.move_selection(delta),
+            Section::Releases => self.releases.move_selection(delta),
             Section::Repos => self.repos.move_selection(delta),
         }
     }
@@ -679,6 +795,43 @@ mod tests {
             ),
         });
         app
+    }
+
+    fn releases_app() -> App {
+        let mut app = loaded_app();
+        app.section = Section::Releases;
+        let request = app.releases.start_loading();
+        app.apply(Message::Releases {
+            request,
+            result: Ok(serde_json::from_str(include_str!(
+                "../../tests/fixtures/release_list.json"
+            ))
+            .unwrap()),
+        });
+        app
+    }
+
+    #[test]
+    fn x_should_delete_the_selected_release() {
+        let mut app = releases_app();
+        assert_eq!(
+            press(&mut app, KeyCode::Char('x')),
+            Action::Release(ReleaseAction::Delete, "v1.3.0".to_owned())
+        );
+    }
+
+    #[test]
+    fn opening_release_detail_should_request_details_once() {
+        let mut app = releases_app();
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.release_details_to_load().as_deref(), Some("v1.3.0"));
+        assert_eq!(app.release_details_to_load(), None);
+    }
+
+    #[test]
+    fn tab_in_releases_should_do_nothing() {
+        let mut app = releases_app();
+        assert_eq!(press(&mut app, KeyCode::Tab), Action::None);
     }
 
     fn repos_app() -> App {
@@ -844,7 +997,7 @@ mod tests {
 
     #[test]
     fn switching_back_to_loaded_section_should_not_refresh() {
-        let mut app = repos_app();
+        let mut app = issues_app();
         assert_eq!(press(&mut app, KeyCode::Char('h')), Action::None);
     }
 

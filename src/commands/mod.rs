@@ -4,6 +4,7 @@ pub mod account;
 pub mod doctor;
 pub mod issue;
 pub mod pr;
+pub mod release;
 pub mod repo;
 pub mod run;
 pub mod update;
@@ -12,7 +13,7 @@ pub mod workflow;
 use inquire::{Confirm, Editor, Select};
 
 use crate::cli::RunOptions;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::gh::{Gh, GhCommand, Runner};
 
 /// Shows the `gh` command, asks for confirmation unless `--yes` was given,
@@ -20,12 +21,34 @@ use crate::gh::{Gh, GhCommand, Runner};
 ///
 /// Always printing the command doubles as a way to learn `gh` itself.
 fn confirm_and_run<R: Runner>(gh: &Gh<R>, cmd: &GhCommand, opts: RunOptions) -> Result<()> {
+    confirm_with(gh, cmd, opts, "Run this?", true)
+}
+
+/// Like [`confirm_and_run`] for things that can't be undone: the question
+/// names what is lost and defaults to "no".
+fn confirm_destructive<R: Runner>(
+    gh: &Gh<R>,
+    cmd: &GhCommand,
+    opts: RunOptions,
+    question: &str,
+) -> Result<()> {
+    confirm_with(gh, cmd, opts, question, false)
+}
+
+fn confirm_with<R: Runner>(
+    gh: &Gh<R>,
+    cmd: &GhCommand,
+    opts: RunOptions,
+    question: &str,
+    default: bool,
+) -> Result<()> {
     println!("  $ {cmd}");
     if opts.dry_run {
         return Ok(());
     }
-    if !opts.yes && !Confirm::new("Run this?").with_default(true).prompt()? {
-        return Ok(());
+    // Declining is a cancellation, so callers (like the dashboard) don't report success.
+    if !opts.yes && !Confirm::new(question).with_default(default).prompt()? {
+        return Err(Error::Cancelled);
     }
     Ok(gh.run(cmd)?)
 }

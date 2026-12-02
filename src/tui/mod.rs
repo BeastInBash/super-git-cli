@@ -22,11 +22,13 @@ use crate::commands;
 use crate::error::{Error, Result};
 use crate::gh::auth::Account;
 use crate::gh::issue;
+use crate::gh::release;
 use crate::gh::repo::{self, RepoFilter};
 use crate::gh::run::{self, RunQuery, RunView};
 use crate::gh::{Gh, GhCommand, Runner, pr};
 use app::{
-    Action, App, IssueAction, Message, PrAction, RepoAction, RunAction, Section, StatusKind,
+    Action, App, IssueAction, Message, PrAction, ReleaseAction, RepoAction, RunAction, Section,
+    StatusKind,
 };
 
 /// How many PRs or runs the dashboard loads per list.
@@ -95,6 +97,9 @@ where
             if let Some(run_id) = self.app.jobs_to_load() {
                 self.load_jobs(run_id);
             }
+            if let Some(tag) = self.app.release_details_to_load() {
+                self.load_release_details(tag);
+            }
             self.refresh_live_runs();
         }
         Ok(())
@@ -107,6 +112,14 @@ where
             Action::SwitchAccount => self.switch_account(terminal)?,
             Action::Pr(action, number) => self.pr_action(action, number, terminal)?,
             Action::Issue(action, number) => self.issue_action(action, number, terminal)?,
+            Action::Release(action, tag) => self.release_action(action, &tag, terminal)?,
+            Action::NewRelease => {
+                let result = suspended(terminal, "New release", Pause::Yes, || {
+                    commands::release::new_interactive(&self.gh)
+                })?;
+                self.report(result, "Release created".to_owned());
+                self.load_releases();
+            }
             Action::NewIssue => {
                 let result = suspended(terminal, "New issue", Pause::Yes, || {
                     commands::issue::new_interactive(&self.gh)
@@ -253,6 +266,49 @@ where
         Ok(())
     }
 
+    fn release_action(
+        &mut self,
+        action: ReleaseAction,
+        tag: &str,
+        terminal: &mut DefaultTerminal,
+    ) -> Result<()> {
+        match action {
+            ReleaseAction::Open => self.open_in_browser(&release::view(tag, true)),
+            ReleaseAction::View => {
+                let result = self.run_in_terminal(terminal, &release::view(tag, false))?;
+                self.report_errors(result);
+            }
+            ReleaseAction::Download => {
+                let title = format!("Download from {tag} (into {})", current_dir_label());
+                let result = suspended(terminal, &title, Pause::Yes, || {
+                    commands::release::download(&self.gh, Some(tag.to_owned()), None, None)
+                })?;
+                self.report(result, format!("Downloaded from {tag}"));
+            }
+            ReleaseAction::Delete => {
+                let result = suspended(
+                    terminal,
+                    &format!("Delete release {tag}"),
+                    Pause::Yes,
+                    || {
+                        commands::release::delete(
+                            &self.gh,
+                            Some(tag.to_owned()),
+                            None,
+                            RunOptions::default(),
+                        )
+                    },
+                )?;
+                if result.is_ok() {
+                    self.app.release_details = None;
+                    self.load_releases();
+                }
+                self.report(result, format!("Deleted release {tag}"));
+            }
+        }
+        Ok(())
+    }
+
     fn repo_action(
         &mut self,
         action: RepoAction,
@@ -289,6 +345,8 @@ where
                 self.load_pull_requests();
                 self.load_issues();
                 self.reload_runs();
+                self.app.release_details = None;
+                self.load_releases();
                 self.load_repos();
             }
             Err(err) => self.report_errors(Err(err)),
@@ -336,6 +394,10 @@ where
             Section::PullRequests => self.load_pull_requests(),
             Section::Issues => self.load_issues(),
             Section::Actions => self.reload_runs(),
+            Section::Releases => {
+                self.app.release_details = None;
+                self.load_releases();
+            }
             Section::Repos => self.load_repos(),
         }
     }
@@ -407,6 +469,23 @@ where
         self.spawn_load(move || Message::Repos {
             request,
             result: gh.repositories(None, filter, LIST_LIMIT),
+        });
+    }
+
+    fn load_releases(&mut self) {
+        let request = self.app.releases.start_loading();
+        let gh = self.gh.clone();
+        self.spawn_load(move || Message::Releases {
+            request,
+            result: gh.releases(LIST_LIMIT),
+        });
+    }
+
+    fn load_release_details(&self, tag: String) {
+        let gh = self.gh.clone();
+        self.spawn_load(move || {
+            let result = Box::new(gh.release(Some(&tag)));
+            Message::ReleaseDetails { tag, result }
         });
     }
 

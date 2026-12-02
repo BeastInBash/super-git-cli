@@ -7,9 +7,10 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, Wrap};
 
-use super::app::{App, JobsView, Overlay, Section, StatusKind};
+use super::app::{App, JobsView, Overlay, ReleaseDetailsView, Section, StatusKind};
 use crate::gh::issue::{Issue, IssueFilter};
 use crate::gh::pr::{PrFilter, PullRequest};
+use crate::gh::release::{Release, ReleaseKind, human_size};
 use crate::gh::repo::{RepoFilter, Repository};
 use crate::gh::run::{Job, RunFilter, RunState, WorkflowRun};
 use crate::time;
@@ -46,6 +47,14 @@ const ISSUE_KEYS: &[(&str, &str)] = &[
     ("c", "Comment (e opens your editor)"),
     ("x", "Close, or reopen if closed"),
     ("n", "New issue"),
+    ("o", "Open in browser"),
+];
+
+const RELEASE_KEYS: &[(&str, &str)] = &[
+    ("v", "View notes and files"),
+    ("d", "Download files or source code"),
+    ("n", "New release (suggests the next version)"),
+    ("x", "Delete (asks first)"),
     ("o", "Open in browser"),
 ];
 
@@ -102,6 +111,17 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 draw_run_detail(frame, area, app.selected_run(), app.jobs.as_ref());
             }
         }
+        Section::Releases => {
+            draw_release_list(frame, list, app);
+            if let Some(area) = detail {
+                draw_release_detail(
+                    frame,
+                    area,
+                    app.selected_release(),
+                    app.release_details.as_ref(),
+                );
+            }
+        }
         Section::Repos => {
             draw_repo_list(frame, list, app);
             if let Some(area) = detail {
@@ -119,6 +139,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
         Section::Actions => {
             " h/l section · j/k move · Enter jobs · L logs · w watch · e rerun · x cancel · o browser · Tab list · ? help · q quit"
+        }
+        Section::Releases => {
+            " h/l section · j/k move · Enter notes & files · v view · d download · n new · x delete · o browser · ? help · q quit"
         }
         Section::Repos => {
             " h/l section · j/k move · Enter details · c clone · v readme · o browser · Tab list · a account · ? help · q quit"
@@ -161,6 +184,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
             .iter()
             .map(|f| (f.label(), *f == app.run_filter))
             .collect(),
+        Section::Releases => Vec::new(),
         Section::Repos => RepoFilter::ALL
             .iter()
             .map(|f| (f.label(), *f == app.repo_filter))
@@ -569,6 +593,121 @@ fn draw_issue_detail(frame: &mut Frame, area: Rect, issue: Option<&Issue>) {
     );
 }
 
+fn kind_span(kind: ReleaseKind) -> Span<'static> {
+    let span = Span::raw(kind.label());
+    match kind {
+        ReleaseKind::Latest => span.green(),
+        ReleaseKind::Prerelease => span.yellow(),
+        ReleaseKind::Draft | ReleaseKind::Release => span.dark_gray(),
+    }
+}
+
+fn draw_release_list(frame: &mut Frame, area: Rect, app: &mut App) {
+    let block = list_block(format!(" Releases ({}) ", app.releases.items.len()));
+    if app.releases.items.is_empty() {
+        let empty = "No releases yet. Press n to create one.";
+        draw_empty(frame, area, block, app.releases.loading, empty);
+        return;
+    }
+    let now = time::now();
+    let rows = app.releases.items.iter().map(|release| {
+        Row::new([
+            Cell::from(release.tag_name.as_str()).fg(ACCENT),
+            Cell::from(release.title()),
+            Cell::from(kind_span(release.kind())),
+            Cell::from(time::ago(release.date(), now)).dark_gray(),
+        ])
+    });
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Fill(1),
+            Constraint::Fill(2),
+            Constraint::Length(12),
+            Constraint::Length(9),
+        ],
+    )
+    .header(
+        Row::new(["Tag", "Title", "", "Published"])
+            .bold()
+            .underlined(),
+    );
+    frame.render_stateful_widget(styled_table(table, block), area, &mut app.releases.table);
+}
+
+fn draw_release_detail(
+    frame: &mut Frame,
+    area: Rect,
+    release: Option<&Release>,
+    details: Option<&ReleaseDetailsView>,
+) {
+    let block = list_block(" Notes & files ".to_owned());
+    let Some(release) = release else {
+        frame.render_widget(block, area);
+        return;
+    };
+    let mut lines = vec![
+        Line::from(format!("{}  {}", release.tag_name, release.title())).bold(),
+        Line::from(kind_span(release.kind())),
+        Line::default(),
+    ];
+    match details
+        .filter(|v| v.tag == release.tag_name)
+        .and_then(|v| v.details.as_ref())
+    {
+        None => lines.push(Line::from("Loading…").dark_gray()),
+        Some(Err(err)) => lines.push(Line::from(err.as_str()).red()),
+        Some(Ok(details)) => {
+            let by = if details.target_commitish.is_empty() {
+                format!("by {}", details.author.login)
+            } else {
+                format!(
+                    "by {} · from {}",
+                    details.author.login,
+                    short_ref(&details.target_commitish)
+                )
+            };
+            lines.push(Line::from(by).dark_gray());
+            lines.push(Line::from(details.url.clone()).dark_gray().underlined());
+            lines.push(Line::default());
+            if details.assets.is_empty() {
+                lines.push(Line::from("No files attached.").dark_gray());
+            } else {
+                lines.push(Line::from(format!("Files ({})", details.assets.len())).bold());
+                for asset in &details.assets {
+                    lines.push(Line::from(vec![
+                        Span::raw(format!("  {}  ", asset.name)),
+                        Span::raw(format!(
+                            "{} · {} downloads",
+                            human_size(asset.size),
+                            asset.download_count
+                        ))
+                        .dark_gray(),
+                    ]));
+                }
+            }
+            lines.push(Line::default());
+            if details.body.trim().is_empty() {
+                lines.push(Line::from("No release notes.").dark_gray().italic());
+            } else {
+                lines.extend(Text::raw(details.body.clone()).lines);
+            }
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block),
+        area,
+    );
+}
+
+/// A branch name as is, or a full commit SHA shortened to 7 characters.
+fn short_ref(target: &str) -> &str {
+    let is_sha = target.len() == 40 && target.chars().all(|c| c.is_ascii_hexdigit());
+    if is_sha { &target[..7] } else { target }
+}
+
 fn draw_repo_list(frame: &mut Frame, area: Rect, app: &mut App) {
     let block = list_block(format!(" Repositories ({}) ", app.repos.items.len()));
     if app.repos.items.is_empty() {
@@ -688,6 +827,7 @@ fn draw_help(frame: &mut Frame, section: Section) {
         Section::PullRequests => (" Pull request keys ", PR_KEYS),
         Section::Issues => (" Issue keys ", ISSUE_KEYS),
         Section::Actions => (" Actions keys ", RUN_KEYS),
+        Section::Releases => (" Release keys ", RELEASE_KEYS),
         Section::Repos => (" Repository keys ", REPO_KEYS),
     };
     let mut lines: Vec<Line> = section_keys.iter().map(key_line).collect();

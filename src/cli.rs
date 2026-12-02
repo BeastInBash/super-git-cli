@@ -53,6 +53,9 @@ pub enum Command {
     /// Work with issues.
     #[command(subcommand, visible_alias = "issues")]
     Issue(IssueCommand),
+    /// Create, download and manage releases.
+    #[command(subcommand, visible_aliases = ["releases", "rel"])]
+    Release(ReleaseCommand),
     /// Create, publish, clone, fork and browse repositories.
     #[command(subcommand, visible_alias = "repos")]
     Repo(RepoCommand),
@@ -243,6 +246,120 @@ pub struct NewIssueArgs {
     /// Assign it to yourself.
     #[arg(long)]
     pub assign_me: bool,
+    /// Use the given values without asking for the rest.
+    #[arg(long)]
+    pub no_prompt: bool,
+    /// Confirmation and dry-run options.
+    #[command(flatten)]
+    pub run: RunOptions,
+}
+
+/// Release commands. Omit the tag to pick from a list.
+#[derive(Debug, Subcommand)]
+pub enum ReleaseCommand {
+    /// List releases.
+    #[command(visible_alias = "ls")]
+    List {
+        /// Maximum number to show.
+        #[arg(short = 'L', long, default_value_t = 20)]
+        limit: u32,
+    },
+    /// Create a release (suggests the next version).
+    #[command(visible_alias = "create")]
+    New(NewReleaseArgs),
+    /// Show a release with its notes and files.
+    View {
+        /// Release tag; pick from a list if omitted.
+        tag: Option<String>,
+        /// Open in the browser instead.
+        #[arg(short, long)]
+        web: bool,
+    },
+    /// Download a release's files or source code.
+    #[command(visible_alias = "dl")]
+    Download {
+        /// Release tag; pick from a list if omitted.
+        tag: Option<String>,
+        /// Only files matching this glob (repeatable); all files with `--all`.
+        #[arg(short, long = "pattern", conflicts_with_all = ["all", "source"])]
+        patterns: Vec<String>,
+        /// Every attached file.
+        #[arg(long, conflicts_with = "source")]
+        all: bool,
+        /// The source code archive instead of attached files.
+        #[arg(long, value_enum)]
+        source: Option<ArchiveFormat>,
+        /// Folder to save into; asked for if omitted.
+        #[arg(short = 'D', long)]
+        dir: Option<String>,
+    },
+    /// Delete a release.
+    #[command(visible_alias = "rm")]
+    Delete {
+        /// Release tag; pick from a list if omitted.
+        tag: Option<String>,
+        /// Also delete the git tag.
+        #[arg(long, conflicts_with = "keep_tag")]
+        cleanup_tag: bool,
+        /// Keep the git tag (the default when not asked).
+        #[arg(long)]
+        keep_tag: bool,
+        /// Confirmation and dry-run options.
+        #[command(flatten)]
+        run: RunOptions,
+    },
+}
+
+/// Source code archive formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ArchiveFormat {
+    /// A .zip file.
+    Zip,
+    /// A .tar.gz file.
+    #[value(name = "tar.gz", alias = "tgz")]
+    TarGz,
+}
+
+impl ArchiveFormat {
+    /// The value `gh release download --archive` expects.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Zip => "zip",
+            Self::TarGz => "tar.gz",
+        }
+    }
+}
+
+/// Options for `release new`.
+#[derive(Debug, Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is an independent command-line flag"
+)]
+pub struct NewReleaseArgs {
+    /// The tag, e.g. v1.2.0; the next version is suggested if omitted.
+    pub tag: Option<String>,
+    /// Title.
+    #[arg(short, long)]
+    pub title: Option<String>,
+    /// Release notes.
+    #[arg(short, long, conflicts_with = "generate_notes")]
+    pub notes: Option<String>,
+    /// Generate notes from merged pull requests and commits.
+    #[arg(short, long)]
+    pub generate_notes: bool,
+    /// Branch to tag (default: the default branch).
+    #[arg(long)]
+    pub target: Option<String>,
+    /// Save as a draft.
+    #[arg(short, long)]
+    pub draft: bool,
+    /// Mark as a pre-release.
+    #[arg(short, long)]
+    pub prerelease: bool,
+    /// Files to attach.
+    #[arg(short, long = "file")]
+    pub files: Vec<String>,
     /// Use the given values without asking for the rest.
     #[arg(long)]
     pub no_prompt: bool,

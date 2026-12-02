@@ -9,6 +9,7 @@ mod command;
 mod error;
 pub mod issue;
 pub mod pr;
+pub mod release;
 pub mod repo;
 pub mod run;
 mod runner;
@@ -23,6 +24,7 @@ pub use runner::{Runner, SystemRunner};
 use auth::Account;
 use issue::{Issue, IssueFilter, RepoLabel};
 use pr::{PrFilter, PullRequest};
+use release::{Release, ReleaseDetails};
 use repo::{License, RepoFilter, Repository, SearchResult};
 use run::{Job, RunQuery, Workflow, WorkflowRun};
 
@@ -165,6 +167,22 @@ impl<R: Runner> Gh<R> {
     /// Fails if `gh` fails or returns unexpected JSON.
     pub fn labels(&self) -> Result<Vec<RepoLabel>, GhError> {
         self.json(&issue::labels())
+    }
+
+    /// Lists releases, newest first.
+    ///
+    /// # Errors
+    /// Fails if `gh` fails or returns unexpected JSON.
+    pub fn releases(&self, limit: u32) -> Result<Vec<Release>, GhError> {
+        self.json(&release::list(limit))
+    }
+
+    /// Fetches a release with its notes and files (the latest when `tag` is `None`).
+    ///
+    /// # Errors
+    /// Fails if `gh` fails or returns unexpected JSON.
+    pub fn release(&self, tag: Option<&str>) -> Result<ReleaseDetails, GhError> {
+        self.json(&release::details(tag))
     }
 
     /// Lists your repositories, or `owner`'s.
