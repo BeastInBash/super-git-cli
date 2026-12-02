@@ -1,0 +1,51 @@
+[package]
+name = "super-git"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "A friendly, interactive front-end for the GitHub CLI (gh)"
+license = "MIT"
+readme = "README.md"
+keywords = ["github", "gh", "cli", "tui", "git"]
+categories = ["command-line-utilities", "development-tools"]
+
+[[bin]]
+name = "super-git"
+path = "src/main.rs"
+
+[lib]
+name = "super_git"
+path = "src/lib.rs"
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive", "env"] }
+inquire = "0.9.5"
+ratatui = "0.30.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+pretty_assertions = "1.4.1"
+
+[lints.rust]
+future_incompatible = { level = "warn", priority = -2 }
+nonstandard_style = { level = "deny", priority = -1 }
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -2 }
+redundant_clone = "deny"
+needless_collect = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+# Pedantic lints that add noise without value for a CLI binary.
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

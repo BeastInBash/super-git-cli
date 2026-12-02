@@ -1,0 +1,173 @@
+//! A typed client for the GitHub CLI.
+//!
+//! super-git never talks to the GitHub API itself: it drives the user's
+//! installed `gh`, so authentication, enterprise hosts and `gh` config all
+//! keep working unchanged.
+
+mod command;
+mod error;
+pub mod pr;
+mod runner;
+
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+
+pub use command::GhCommand;
+pub use error::GhError;
+pub use runner::{Runner, SystemRunner};
+
+use pr::{PrFilter, PullRequest};
+
+/// The repository `gh` resolved for the current directory (or `--repo`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Repo {
+    /// `OWNER/REPO`.
+    pub full_name: String,
+    /// The default branch, usually `main`.
+    pub default_branch: String,
+}
+
+/// High-level operations on top of a [`Runner`].
+///
+/// Generic over the runner (static dispatch) so tests can substitute a fake
+/// without paying for dynamic dispatch in the real binary.
+#[derive(Debug, Clone)]
+pub struct Gh<R = SystemRunner> {
+    runner: R,
+}
+
+impl<R: Runner> Gh<R> {
+    /// Wraps a runner.
+    pub fn new(runner: R) -> Self {
+        Self { runner }
+    }
+
+    /// Returns `gh --version`'s first line.
+    ///
+    /// # Errors
+    /// Fails with [`GhError::NotInstalled`] if `gh` is missing.
+    pub fn version(&self) -> Result<String, GhError> {
+        let out = self.runner.capture(&GhCommand::new(["--version"]))?;
+        Ok(out.lines().next().unwrap_or_default().to_owned())
+    }
+
+    /// Returns the output of `gh auth status`.
+    ///
+    /// # Errors
+    /// Fails if the user is not logged in.
+    pub fn auth_status(&self) -> Result<String, GhError> {
+        self.runner.capture(&GhCommand::new(["auth", "status"]))
+    }
+
+    /// Resolves the target repository.
+    ///
+    /// Uses `gh api` rather than `gh repo view` because only the former
+    /// honors `GH_REPO`, which is how `--repo` is passed down.
+    ///
+    /// # Errors
+    /// Fails outside a GitHub repository when no `--repo` was given.
+    pub fn repo(&self) -> Result<Repo, GhError> {
+        self.json(&GhCommand::new(["api", "repos/{owner}/{repo}"]))
+    }
+
+    /// Lists the branches of the target repository.
+    ///
+    /// # Errors
+    /// Fails if `gh api` fails.
+    pub fn branches(&self) -> Result<Vec<String>, GhError> {
+        let cmd = GhCommand::new(["api", "repos/{owner}/{repo}/branches", "--paginate"])
+            .flag("--jq", ".[].name");
+        let out = self.runner.capture(&cmd)?;
+        Ok(out.lines().map(str::to_owned).collect())
+    }
+
+    /// Lists open pull requests matching `filter`.
+    ///
+    /// # Errors
+    /// Fails if `gh` fails or returns unexpected JSON.
+    pub fn pull_requests(&self, filter: PrFilter, limit: u32) -> Result<Vec<PullRequest>, GhError> {
+        self.json(&pr::list(filter, limit))
+    }
+
+    /// Runs `cmd` attached to the terminal, so the user sees `gh`'s own
+    /// output and prompts.
+    ///
+    /// # Errors
+    /// Fails if `gh` cannot be started or exits unsuccessfully.
+    pub fn run(&self, cmd: &GhCommand) -> Result<(), GhError> {
+        self.runner.interactive(cmd)
+    }
+
+    /// Starts `cmd` in the background with its output discarded, e.g. to
+    /// open a page in the browser.
+    ///
+    /// # Errors
+    /// Fails if `gh` cannot be started.
+    pub fn spawn(&self, cmd: &GhCommand) -> Result<(), GhError> {
+        self.runner.detached(cmd)
+    }
+
+    fn json<T: DeserializeOwned>(&self, cmd: &GhCommand) -> Result<T, GhError> {
+        let out = self.runner.capture(cmd)?;
+        serde_json::from_str(&out).map_err(|source| GhError::Parse {
+            command: cmd.summary(),
+            source,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+
+    /// Returns canned stdout for every captured command.
+    struct FakeRunner(&'static str);
+
+    impl Runner for FakeRunner {
+        fn capture(&self, _cmd: &GhCommand) -> Result<String, GhError> {
+            Ok(self.0.to_owned())
+        }
+        fn interactive(&self, _cmd: &GhCommand) -> Result<(), GhError> {
+            Ok(())
+        }
+        fn detached(&self, _cmd: &GhCommand) -> Result<(), GhError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn pull_requests_should_parse_runner_output() {
+        let gh = Gh::new(FakeRunner(include_str!(
+            "../../tests/fixtures/pr_list.json"
+        )));
+        let numbers: Vec<u64> = gh
+            .pull_requests(PrFilter::Open, 30)
+            .unwrap()
+            .iter()
+            .map(|pr| pr.number)
+            .collect();
+        assert_eq!(numbers, [42, 41]);
+    }
+
+    #[test]
+    fn pull_requests_should_report_unexpected_json() {
+        let gh = Gh::new(FakeRunner("not json"));
+        let err = gh.pull_requests(PrFilter::Open, 30).unwrap_err();
+        assert!(matches!(err, GhError::Parse { .. }));
+    }
+
+    #[test]
+    fn repo_should_parse_default_branch() {
+        let gh = Gh::new(FakeRunner(
+            r#"{"full_name":"o/r","default_branch":"trunk","private":false}"#,
+        ));
+        assert_eq!(gh.repo().unwrap().default_branch, "trunk");
+    }
+
+    #[test]
+    fn branches_should_return_one_name_per_line() {
+        let gh = Gh::new(FakeRunner("main\nfeat/login\n"));
+        assert_eq!(gh.branches().unwrap(), ["main", "feat/login"]);
+    }
+}
