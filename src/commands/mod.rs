@@ -2,13 +2,14 @@
 
 pub mod account;
 pub mod doctor;
+pub mod issue;
 pub mod pr;
 pub mod repo;
 pub mod run;
 pub mod update;
 pub mod workflow;
 
-use inquire::{Confirm, Select};
+use inquire::{Confirm, Editor, Select};
 
 use crate::cli::RunOptions;
 use crate::error::Result;
@@ -27,6 +28,23 @@ fn confirm_and_run<R: Runner>(gh: &Gh<R>, cmd: &GhCommand, opts: RunOptions) -> 
         return Ok(());
     }
     Ok(gh.run(cmd)?)
+}
+
+/// Asks for longer Markdown text: Enter skips (or submits), `e` opens
+/// `$EDITOR`, so descriptions and comments can be written in nvim or vim.
+fn ask_long_text(message: &str, required: bool) -> Result<String> {
+    let help = if required {
+        "Press e to write it in your editor, then Enter"
+    } else {
+        "Optional — press e to write it in your editor, or Enter to skip"
+    };
+    let mut prompt = Editor::new(message)
+        .with_file_extension(".md")
+        .with_help_message(help);
+    if required {
+        prompt = prompt.with_validator(inquire::required!("This can't be empty"));
+    }
+    Ok(prompt.prompt()?.trim().to_owned())
 }
 
 /// Offers the repository's branches, default branch first.

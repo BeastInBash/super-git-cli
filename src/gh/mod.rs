@@ -7,6 +7,7 @@
 pub mod auth;
 mod command;
 mod error;
+pub mod issue;
 pub mod pr;
 pub mod repo;
 pub mod run;
@@ -20,6 +21,7 @@ pub use error::GhError;
 pub use runner::{Runner, SystemRunner};
 
 use auth::Account;
+use issue::{Issue, IssueFilter, RepoLabel};
 use pr::{PrFilter, PullRequest};
 use repo::{License, RepoFilter, Repository, SearchResult};
 use run::{Job, RunQuery, Workflow, WorkflowRun};
@@ -134,6 +136,27 @@ impl<R: Runner> Gh<R> {
     /// Fails if `gh` fails or returns unexpected JSON.
     pub fn workflows(&self) -> Result<Vec<Workflow>, GhError> {
         self.json(&run::workflows())
+    }
+
+    /// Lists issues matching `filter` (and `label`).
+    ///
+    /// # Errors
+    /// Fails if `gh` fails or returns unexpected JSON.
+    pub fn issues(
+        &self,
+        filter: IssueFilter,
+        label: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<Issue>, GhError> {
+        self.json(&issue::list(filter, label, limit))
+    }
+
+    /// Lists the repository's labels.
+    ///
+    /// # Errors
+    /// Fails if `gh` fails or returns unexpected JSON.
+    pub fn labels(&self) -> Result<Vec<RepoLabel>, GhError> {
+        self.json(&issue::labels())
     }
 
     /// Lists your repositories, or `owner`'s.

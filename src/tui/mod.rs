@@ -21,10 +21,13 @@ use crate::cli::RunOptions;
 use crate::commands;
 use crate::error::{Error, Result};
 use crate::gh::auth::Account;
+use crate::gh::issue;
 use crate::gh::repo::{self, RepoFilter};
 use crate::gh::run::{self, RunQuery, RunView};
 use crate::gh::{Gh, GhCommand, Runner, pr};
-use app::{Action, App, Message, PrAction, RepoAction, RunAction, Section, StatusKind};
+use app::{
+    Action, App, IssueAction, Message, PrAction, RepoAction, RunAction, Section, StatusKind,
+};
 
 /// How many PRs or runs the dashboard loads per list.
 const LIST_LIMIT: u32 = 100;
@@ -103,6 +106,14 @@ where
             Action::Refresh => self.refresh(),
             Action::SwitchAccount => self.switch_account(terminal)?,
             Action::Pr(action, number) => self.pr_action(action, number, terminal)?,
+            Action::Issue(action, number) => self.issue_action(action, number, terminal)?,
+            Action::NewIssue => {
+                let result = suspended(terminal, "New issue", Pause::Yes, || {
+                    commands::issue::new_interactive(&self.gh)
+                })?;
+                self.report(result, "Issue created".to_owned());
+                self.load_issues();
+            }
             Action::Run(action, id) => self.run_action(action, id, terminal)?,
             Action::Repo(action, name) => self.repo_action(action, &name, terminal)?,
         }
@@ -134,6 +145,50 @@ where
                 self.load_pull_requests();
             }
         }
+        Ok(())
+    }
+
+    fn issue_action(
+        &mut self,
+        action: IssueAction,
+        number: u64,
+        terminal: &mut DefaultTerminal,
+    ) -> Result<()> {
+        let no_options = RunOptions::default();
+        let (result, success) = match action {
+            IssueAction::Open => {
+                self.open_in_browser(&issue::view(number, false, true));
+                return Ok(());
+            }
+            IssueAction::View => {
+                let result = self.run_in_terminal(terminal, &issue::view(number, true, false))?;
+                self.report_errors(result);
+                return Ok(());
+            }
+            IssueAction::Comment => {
+                let result = suspended(
+                    terminal,
+                    &format!("Comment on #{number}"),
+                    Pause::Yes,
+                    || commands::issue::comment(&self.gh, Some(number), None, no_options),
+                )?;
+                (result, format!("Commented on #{number}"))
+            }
+            IssueAction::Close => {
+                let result = suspended(terminal, &format!("Close #{number}"), Pause::Yes, || {
+                    commands::issue::close(&self.gh, Some(number), None, None, no_options)
+                })?;
+                (result, format!("Closed #{number}"))
+            }
+            IssueAction::Reopen => {
+                let result = suspended(terminal, &format!("Reopen #{number}"), Pause::Yes, || {
+                    commands::issue::reopen(&self.gh, Some(number), no_options)
+                })?;
+                (result, format!("Reopened #{number}"))
+            }
+        };
+        self.report(result, success);
+        self.load_issues();
         Ok(())
     }
 
@@ -206,6 +261,7 @@ where
                 self.app.account = Some(account.login);
                 self.load_repo();
                 self.load_pull_requests();
+                self.load_issues();
                 self.reload_runs();
                 self.load_repos();
             }
@@ -252,6 +308,7 @@ where
     fn refresh(&mut self) {
         match self.app.section {
             Section::PullRequests => self.load_pull_requests(),
+            Section::Issues => self.load_issues(),
             Section::Actions => self.reload_runs(),
             Section::Repos => self.load_repos(),
         }
@@ -289,6 +346,16 @@ where
         self.spawn_load(move || Message::PullRequests {
             request,
             result: gh.pull_requests(filter, LIST_LIMIT),
+        });
+    }
+
+    fn load_issues(&mut self) {
+        let request = self.app.issues.start_loading();
+        let filter = self.app.issue_filter;
+        let gh = self.gh.clone();
+        self.spawn_load(move || Message::Issues {
+            request,
+            result: gh.issues(filter, None, LIST_LIMIT),
         });
     }
 

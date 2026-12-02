@@ -2,6 +2,7 @@
 
 use clap::{Args, Parser, Subcommand};
 
+use crate::gh::issue::{CloseReason, IssueFilter};
 use crate::gh::pr::{MergeMethod, PrFilter};
 use crate::gh::repo::{RepoFilter, Visibility};
 use crate::gh::run::RunFilter;
@@ -49,6 +50,9 @@ pub enum Command {
     /// Work with pull requests.
     #[command(subcommand, visible_alias = "prs")]
     Pr(PrCommand),
+    /// Work with issues.
+    #[command(subcommand, visible_alias = "issues")]
+    Issue(IssueCommand),
     /// Create, publish, clone, fork and browse repositories.
     #[command(subcommand, visible_alias = "repos")]
     Repo(RepoCommand),
@@ -110,6 +114,94 @@ pub enum PrCommand {
     },
     /// Merge a pull request.
     Merge(MergeArgs),
+}
+
+/// Issue commands. Omit the number to pick from a list.
+#[derive(Debug, Subcommand)]
+pub enum IssueCommand {
+    /// List issues.
+    #[command(visible_alias = "ls")]
+    List {
+        /// Which issues to show.
+        #[arg(short, long, value_enum, default_value_t)]
+        filter: IssueFilter,
+        /// Only issues with this label.
+        #[arg(short, long)]
+        label: Option<String>,
+        /// Maximum number to show.
+        #[arg(short = 'L', long, default_value_t = 30)]
+        limit: u32,
+    },
+    /// Open a new issue.
+    #[command(visible_alias = "create")]
+    New(NewIssueArgs),
+    /// Show an issue with its comments.
+    View {
+        /// Issue number; pick from a list if omitted.
+        number: Option<u64>,
+        /// Open in the browser instead.
+        #[arg(short, long)]
+        web: bool,
+    },
+    /// Comment on an issue (press e to write it in your editor).
+    Comment {
+        /// Issue number; pick from a list if omitted.
+        number: Option<u64>,
+        /// The comment; asked for if omitted.
+        #[arg(short, long)]
+        body: Option<String>,
+        /// Confirmation and dry-run options.
+        #[command(flatten)]
+        run: RunOptions,
+    },
+    /// Close an issue.
+    Close {
+        /// Issue number; pick from a list if omitted.
+        number: Option<u64>,
+        /// Why it is being closed; asked for if omitted.
+        #[arg(short, long, value_enum)]
+        reason: Option<CloseReason>,
+        /// A closing comment.
+        #[arg(short, long)]
+        comment: Option<String>,
+        /// Confirmation and dry-run options.
+        #[command(flatten)]
+        run: RunOptions,
+    },
+    /// Reopen a closed issue.
+    Reopen {
+        /// Issue number; pick from closed issues if omitted.
+        number: Option<u64>,
+        /// Confirmation and dry-run options.
+        #[command(flatten)]
+        run: RunOptions,
+    },
+}
+
+/// Options for `issue new`.
+#[derive(Debug, Args)]
+pub struct NewIssueArgs {
+    /// Title.
+    #[arg(short, long)]
+    pub title: Option<String>,
+    /// Description.
+    #[arg(short, long)]
+    pub body: Option<String>,
+    /// Add a label (repeatable, or comma-separated).
+    #[arg(short, long = "label", value_delimiter = ',')]
+    pub labels: Vec<String>,
+    /// Assign someone (repeatable, or comma-separated).
+    #[arg(short = 'A', long = "assignee", value_delimiter = ',')]
+    pub assignees: Vec<String>,
+    /// Assign it to yourself.
+    #[arg(long)]
+    pub assign_me: bool,
+    /// Use the given values without asking for the rest.
+    #[arg(long)]
+    pub no_prompt: bool,
+    /// Confirmation and dry-run options.
+    #[command(flatten)]
+    pub run: RunOptions,
 }
 
 /// Repository commands. Anything you leave out is asked for interactively.

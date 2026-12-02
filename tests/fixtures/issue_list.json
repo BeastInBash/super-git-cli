@@ -1,0 +1,4 @@
+[
+  {"assignees":[{"id":"U_1","login":"alice","name":"Alice"},{"id":"U_2","login":"bob","name":""}],"author":{"id":"U_3","is_bot":false,"login":"carol","name":"Carol"},"body":"Steps:\n1. Run it\n2. It crashes","createdAt":"2026-11-30T10:00:00Z","labels":[{"id":"L_1","name":"bug","description":"","color":"d73a4a"},{"id":"L_2","name":"help wanted","description":"","color":"008672"}],"number":7,"state":"OPEN","title":"Crash on start","updatedAt":"2026-12-01T10:00:00Z","url":"https://github.com/example/repo/issues/7"},
+  {"assignees":[],"author":{"id":"U_1","is_bot":false,"login":"alice","name":"Alice"},"body":"","createdAt":"2026-11-01T10:00:00Z","labels":[],"number":3,"state":"CLOSED","title":"Add dark mode","updatedAt":"2026-11-15T10:00:00Z","url":"https://github.com/example/repo/issues/3"}
+]

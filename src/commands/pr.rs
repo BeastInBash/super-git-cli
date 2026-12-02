@@ -2,7 +2,7 @@
 
 use inquire::{Confirm, Select, Text};
 
-use super::{confirm_and_run, pick_branch, truncate};
+use super::{ask_long_text, confirm_and_run, pick_branch, truncate};
 use crate::cli::{MergeArgs, NewArgs, RunOptions};
 use crate::error::{Error, Result};
 use crate::gh::pr::{self, MergeMethod, NewPullRequest, PrFilter, PullRequest};
@@ -54,9 +54,7 @@ pub fn new<R: Runner>(gh: &Gh<R>, args: NewArgs) -> Result<()> {
     };
     let body = match args.body {
         Some(body) => body,
-        None if prompt => Text::new("Description:")
-            .with_help_message("Optional. Markdown is supported.")
-            .prompt()?,
+        None if prompt => ask_long_text("Description:", false)?,
         None => String::new(),
     };
     let draft = args.draft

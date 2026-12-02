@@ -18,7 +18,7 @@ pub use error::{Error, Result};
 
 use std::io::IsTerminal;
 
-use cli::{Cli, Command, PrCommand, RepoCommand, RunCommand, WorkflowCommand};
+use cli::{Cli, Command, IssueCommand, PrCommand, RepoCommand, RunCommand, WorkflowCommand};
 use gh::run::{RunQuery, RunView};
 use gh::{Gh, SystemRunner};
 
@@ -46,6 +46,10 @@ pub fn run(cli: Cli) -> Result<()> {
             gh.version()?;
             let account = commands::account::choose_at_startup(&gh, account, is_interactive())?;
             tui::run(&gh, account)
+        }
+        Some(Command::Issue(command)) => {
+            commands::account::choose_at_startup(&gh, account, is_interactive())?;
+            issue_command(&gh, command)
         }
         Some(Command::Repo(command)) => {
             commands::account::choose_at_startup(&gh, account, is_interactive())?;
@@ -94,6 +98,27 @@ pub fn run(cli: Cli) -> Result<()> {
                 PrCommand::Merge(args) => commands::pr::merge(&gh, &args),
             }
         }
+    }
+}
+
+fn issue_command(gh: &Gh, command: IssueCommand) -> Result<()> {
+    use commands::issue;
+    match command {
+        IssueCommand::List {
+            filter,
+            label,
+            limit,
+        } => issue::list(gh, filter, label.as_deref(), limit),
+        IssueCommand::New(args) => issue::new(gh, args),
+        IssueCommand::View { number, web } => issue::view(gh, number, web),
+        IssueCommand::Comment { number, body, run } => issue::comment(gh, number, body, run),
+        IssueCommand::Close {
+            number,
+            reason,
+            comment,
+            run,
+        } => issue::close(gh, number, reason, comment, run),
+        IssueCommand::Reopen { number, run } => issue::reopen(gh, number, run),
     }
 }
 

@@ -3,6 +3,7 @@
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::TableState;
 
+use crate::gh::issue::{Issue, IssueFilter};
 use crate::gh::pr::{PrFilter, PullRequest};
 use crate::gh::repo::{RepoFilter, Repository};
 use crate::gh::run::{Job, RunFilter, RunState, RunView, WorkflowRun};
@@ -14,6 +15,8 @@ pub enum Section {
     /// Pull requests.
     #[default]
     PullRequests,
+    /// Issues.
+    Issues,
     /// GitHub Actions workflow runs.
     Actions,
     /// Your repositories.
@@ -22,12 +25,13 @@ pub enum Section {
 
 impl Section {
     /// Every section, in tab order.
-    pub const ALL: [Self; 3] = [Self::PullRequests, Self::Actions, Self::Repos];
+    pub const ALL: [Self; 4] = [Self::PullRequests, Self::Issues, Self::Actions, Self::Repos];
 
     /// The tab label.
     pub fn label(self) -> &'static str {
         match self {
             Self::PullRequests => "Pull requests",
+            Self::Issues => "Issues",
             Self::Actions => "Actions",
             Self::Repos => "Repos",
         }
@@ -70,6 +74,21 @@ pub enum RunAction {
     Cancel,
 }
 
+/// What to do with an issue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueAction {
+    /// Show it with its comments in the terminal.
+    View,
+    /// Open it in the browser.
+    Open,
+    /// Add a comment.
+    Comment,
+    /// Close it.
+    Close,
+    /// Reopen it.
+    Reopen,
+}
+
 /// What to do with a repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepoAction {
@@ -92,6 +111,10 @@ pub enum Action {
     SwitchAccount,
     /// Act on the pull request with this number.
     Pr(PrAction, u64),
+    /// Act on the issue with this number.
+    Issue(IssueAction, u64),
+    /// Open a new issue.
+    NewIssue,
     /// Act on the workflow run with this id.
     Run(RunAction, u64),
     /// Act on the repository with this `OWNER/NAME`.
@@ -109,6 +132,13 @@ pub enum Message {
         request: u64,
         /// The loaded PRs or the failure.
         result: Result<Vec<PullRequest>, GhError>,
+    },
+    /// An issue list finished loading.
+    Issues {
+        /// The id from [`ListView::start_loading`]; stale results are dropped.
+        request: u64,
+        /// The loaded issues or the failure.
+        result: Result<Vec<Issue>, GhError>,
     },
     /// A run list finished loading.
     Runs {
@@ -271,6 +301,10 @@ pub struct App {
     pub pr_filter: PrFilter,
     /// Pull requests for the active filter.
     pub prs: ListView<PullRequest>,
+    /// The active issue filter.
+    pub issue_filter: IssueFilter,
+    /// Issues for the active filter.
+    pub issues: ListView<Issue>,
     /// The active run filter.
     pub run_filter: RunFilter,
     /// Workflow runs for the active filter.
@@ -299,6 +333,11 @@ impl App {
         self.prs.selected()
     }
 
+    /// The selected issue.
+    pub fn selected_issue(&self) -> Option<&Issue> {
+        self.issues.selected()
+    }
+
     /// The selected workflow run.
     pub fn selected_run(&self) -> Option<&WorkflowRun> {
         self.runs.selected()
@@ -313,6 +352,7 @@ impl App {
     pub fn loading(&self) -> bool {
         match self.section {
             Section::PullRequests => self.prs.loading,
+            Section::Issues => self.issues.loading,
             Section::Actions => self.runs.loading,
             Section::Repos => self.repos.loading,
         }
@@ -359,6 +399,9 @@ impl App {
             Message::Repo(Err(err)) => Some(err),
             Message::PullRequests { request, result } => {
                 self.prs.finish(request, result, |pr| pr.number)
+            }
+            Message::Issues { request, result } => {
+                self.issues.finish(request, result, |issue| issue.number)
             }
             Message::Runs { request, result } => {
                 self.runs.finish(request, result, |run| run.database_id)
@@ -419,6 +462,7 @@ impl App {
             KeyCode::Char(c) => {
                 return match self.section {
                     Section::PullRequests => self.pr_key(c),
+                    Section::Issues => self.issue_key(c),
                     Section::Actions => self.run_key(c),
                     Section::Repos => self.repo_key(c),
                 };
@@ -438,6 +482,24 @@ impl App {
         };
         self.selected_pr()
             .map_or(Action::None, |pr| Action::Pr(action, pr.number))
+    }
+
+    fn issue_key(&self, key: char) -> Action {
+        if key == 'n' {
+            return Action::NewIssue;
+        }
+        let Some(issue) = self.selected_issue() else {
+            return Action::None;
+        };
+        let action = match key {
+            'v' => IssueAction::View,
+            'o' => IssueAction::Open,
+            'c' => IssueAction::Comment,
+            'x' if issue.is_closed() => IssueAction::Reopen,
+            'x' => IssueAction::Close,
+            _ => return Action::None,
+        };
+        Action::Issue(action, issue.number)
     }
 
     fn run_key(&self, key: char) -> Action {
@@ -477,6 +539,7 @@ impl App {
         self.section = section;
         let list_loaded = match section {
             Section::PullRequests => self.prs.loaded || self.prs.loading,
+            Section::Issues => self.issues.loaded || self.issues.loading,
             Section::Actions => self.runs.loaded || self.runs.loading,
             Section::Repos => self.repos.loaded || self.repos.loading,
         };
@@ -490,6 +553,7 @@ impl App {
     fn next_filter(&mut self) -> Action {
         match self.section {
             Section::PullRequests => self.set_pr_filter(self.pr_filter.next()),
+            Section::Issues => self.set_issue_filter(self.issue_filter.next()),
             Section::Actions => self.set_run_filter(self.run_filter.next()),
             Section::Repos => self.set_repo_filter(self.repo_filter.next()),
         }
@@ -500,6 +564,9 @@ impl App {
             Section::PullRequests => PrFilter::ALL
                 .get(index)
                 .map_or(Action::None, |&f| self.set_pr_filter(f)),
+            Section::Issues => IssueFilter::ALL
+                .get(index)
+                .map_or(Action::None, |&f| self.set_issue_filter(f)),
             Section::Actions => RunFilter::ALL
                 .get(index)
                 .map_or(Action::None, |&f| self.set_run_filter(f)),
@@ -527,6 +594,15 @@ impl App {
         Action::Refresh
     }
 
+    fn set_issue_filter(&mut self, filter: IssueFilter) -> Action {
+        if filter == self.issue_filter {
+            return Action::None;
+        }
+        self.issue_filter = filter;
+        self.issues.clear();
+        Action::Refresh
+    }
+
     fn set_repo_filter(&mut self, filter: RepoFilter) -> Action {
         if filter == self.repo_filter {
             return Action::None;
@@ -539,6 +615,7 @@ impl App {
     fn move_selection(&mut self, delta: isize) {
         match self.section {
             Section::PullRequests => self.prs.move_selection(delta),
+            Section::Issues => self.issues.move_selection(delta),
             Section::Actions => self.runs.move_selection(delta),
             Section::Repos => self.repos.move_selection(delta),
         }
@@ -575,6 +652,19 @@ mod tests {
         app.apply(Message::Runs {
             request,
             result: Ok(runs()),
+        });
+        app
+    }
+
+    fn issues_app() -> App {
+        let mut app = loaded_app();
+        app.section = Section::Issues;
+        let request = app.issues.start_loading();
+        app.apply(Message::Issues {
+            request,
+            result: Ok(
+                serde_json::from_str(include_str!("../../tests/fixtures/issue_list.json")).unwrap(),
+            ),
         });
         app
     }
@@ -693,16 +783,22 @@ mod tests {
     }
 
     #[test]
-    fn l_should_switch_to_unloaded_actions_and_refresh() {
+    fn l_should_switch_to_unloaded_issues_and_refresh() {
         let mut app = loaded_app();
         assert_eq!(press(&mut app, KeyCode::Char('l')), Action::Refresh);
     }
 
     #[test]
-    fn h_should_switch_back_to_pull_requests() {
+    fn h_should_go_to_the_previous_section() {
         let mut app = actions_app();
         press(&mut app, KeyCode::Char('h'));
-        assert_eq!(app.section, Section::PullRequests);
+        assert_eq!(app.section, Section::Issues);
+    }
+
+    #[test]
+    fn h_on_first_section_should_stay() {
+        let mut app = loaded_app();
+        assert_eq!(press(&mut app, KeyCode::Char('h')), Action::None);
     }
 
     #[test]
@@ -736,8 +832,43 @@ mod tests {
 
     #[test]
     fn switching_back_to_loaded_section_should_not_refresh() {
-        let mut app = actions_app();
+        let mut app = repos_app();
         assert_eq!(press(&mut app, KeyCode::Char('h')), Action::None);
+    }
+
+    #[test]
+    fn x_should_close_an_open_issue() {
+        let mut app = issues_app();
+        assert_eq!(
+            press(&mut app, KeyCode::Char('x')),
+            Action::Issue(IssueAction::Close, 7)
+        );
+    }
+
+    #[test]
+    fn x_should_reopen_a_closed_issue() {
+        let mut app = issues_app();
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(
+            press(&mut app, KeyCode::Char('x')),
+            Action::Issue(IssueAction::Reopen, 3)
+        );
+    }
+
+    #[test]
+    fn n_should_open_a_new_issue_even_without_issues() {
+        let mut app = App {
+            section: Section::Issues,
+            ..App::default()
+        };
+        assert_eq!(press(&mut app, KeyCode::Char('n')), Action::NewIssue);
+    }
+
+    #[test]
+    fn issue_filters_should_include_closed_on_key_4() {
+        let mut app = issues_app();
+        press(&mut app, KeyCode::Char('4'));
+        assert_eq!(app.issue_filter, IssueFilter::Closed);
     }
 
     #[test]

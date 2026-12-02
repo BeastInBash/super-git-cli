@@ -8,6 +8,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, Wrap};
 
 use super::app::{App, JobsView, Overlay, Section, StatusKind};
+use crate::gh::issue::{Issue, IssueFilter};
 use crate::gh::pr::{PrFilter, PullRequest};
 use crate::gh::repo::{RepoFilter, Repository};
 use crate::gh::run::{Job, RunFilter, RunState, WorkflowRun};
@@ -17,7 +18,7 @@ const ACCENT: Color = Color::Cyan;
 
 /// Keys that work everywhere, as `(key, description)`.
 const COMMON_KEYS: &[(&str, &str)] = &[
-    ("h / l", "Section: pull requests / actions / repos"),
+    ("h / l", "Previous / next section"),
     ("j / k", "Move down / up"),
     ("gg / G", "First / last"),
     ("Ctrl-d / Ctrl-u", "Half a page down / up"),
@@ -34,6 +35,14 @@ const PR_KEYS: &[(&str, &str)] = &[
     ("v", "View in terminal"),
     ("o", "Open in browser"),
     ("m", "Merge…"),
+];
+
+const ISSUE_KEYS: &[(&str, &str)] = &[
+    ("v", "View with comments"),
+    ("c", "Comment (e opens your editor)"),
+    ("x", "Close, or reopen if closed"),
+    ("n", "New issue"),
+    ("o", "Open in browser"),
 ];
 
 const REPO_KEYS: &[(&str, &str)] = &[
@@ -77,6 +86,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 draw_pr_detail(frame, area, app.selected_pr());
             }
         }
+        Section::Issues => {
+            draw_issue_list(frame, list, app);
+            if let Some(area) = detail {
+                draw_issue_detail(frame, area, app.selected_issue());
+            }
+        }
         Section::Actions => {
             draw_run_list(frame, list, app);
             if let Some(area) = detail {
@@ -94,6 +109,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let hint = match app.section {
         Section::PullRequests => {
             " h/l section · j/k move · Enter details · c checkout · o browser · m merge · Tab list · a account · ? help · q quit"
+        }
+        Section::Issues => {
+            " h/l section · j/k move · Enter details · v view · c comment · x close · n new · o browser · Tab list · ? help · q quit"
         }
         Section::Actions => {
             " h/l section · j/k move · Enter jobs · L logs · w watch · e rerun · x cancel · o browser · Tab list · ? help · q quit"
@@ -130,6 +148,10 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         Section::PullRequests => PrFilter::ALL
             .iter()
             .map(|f| (f.label(), *f == app.pr_filter))
+            .collect(),
+        Section::Issues => IssueFilter::ALL
+            .iter()
+            .map(|f| (f.label(), *f == app.issue_filter))
             .collect(),
         Section::Actions => RunFilter::ALL
             .iter()
@@ -397,6 +419,88 @@ fn job_lines(job: &Job) -> Vec<Line<'_>> {
     lines
 }
 
+fn draw_issue_list(frame: &mut Frame, area: Rect, app: &mut App) {
+    let block = list_block(format!(" Issues ({}) ", app.issues.items.len()));
+    if app.issues.items.is_empty() {
+        draw_empty(frame, area, block, app.issues.loading, "No issues here.");
+        return;
+    }
+    let now = time::now();
+    let rows = app.issues.items.iter().map(|issue| {
+        let number = Cell::from(format!("#{}", issue.number));
+        let number = if issue.is_closed() {
+            number.dark_gray()
+        } else {
+            number.fg(Color::Green)
+        };
+        Row::new([
+            number,
+            Cell::from(issue.title.as_str()),
+            Cell::from(issue.label_names()).yellow(),
+            Cell::from(issue.author.login.as_str()).dark_gray(),
+            Cell::from(time::ago(&issue.updated_at, now)).dark_gray(),
+        ])
+    });
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(7),
+            Constraint::Fill(3),
+            Constraint::Fill(1),
+            Constraint::Length(16),
+            Constraint::Length(9),
+        ],
+    )
+    .header(
+        Row::new(["#", "Title", "Labels", "Author", "Updated"])
+            .bold()
+            .underlined(),
+    );
+    frame.render_stateful_widget(styled_table(table, block), area, &mut app.issues.table);
+}
+
+fn draw_issue_detail(frame: &mut Frame, area: Rect, issue: Option<&Issue>) {
+    let block = list_block(" Details ".to_owned());
+    let Some(issue) = issue else {
+        frame.render_widget(block, area);
+        return;
+    };
+    let state = if issue.is_closed() {
+        "closed".dark_gray()
+    } else {
+        "open".green()
+    };
+    let mut lines = vec![
+        Line::from(format!("#{} {}", issue.number, issue.title)).bold(),
+        Line::default(),
+        Line::from(vec![
+            state,
+            Span::raw(" · opened by "),
+            Span::raw(issue.author.login.as_str()).bold(),
+        ]),
+    ];
+    if !issue.labels.is_empty() {
+        lines.push(Line::from(format!("Labels: {}", issue.label_names())).yellow());
+    }
+    if !issue.assignees.is_empty() {
+        lines.push(Line::from(format!("Assigned: {}", issue.assignee_names())));
+    }
+    lines.push(Line::from(format!("Updated: {}", issue.updated_at)).dark_gray());
+    lines.push(Line::from(issue.url.as_str()).dark_gray().underlined());
+    lines.push(Line::default());
+    if issue.body.trim().is_empty() {
+        lines.push(Line::from("No description.").dark_gray().italic());
+    } else {
+        lines.extend(Text::raw(issue.body.as_str()).lines);
+    }
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block),
+        area,
+    );
+}
+
 fn draw_repo_list(frame: &mut Frame, area: Rect, app: &mut App) {
     let block = list_block(format!(" Repositories ({}) ", app.repos.items.len()));
     if app.repos.items.is_empty() {
@@ -514,6 +618,7 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
 fn draw_help(frame: &mut Frame, section: Section) {
     let (title, section_keys) = match section {
         Section::PullRequests => (" Pull request keys ", PR_KEYS),
+        Section::Issues => (" Issue keys ", ISSUE_KEYS),
         Section::Actions => (" Actions keys ", RUN_KEYS),
         Section::Repos => (" Repository keys ", REPO_KEYS),
     };
