@@ -15,6 +15,7 @@ use crate::tui::app::App;
 use crate::tui::checks_pane::ChecksPane;
 use crate::tui::dialog::{Dialog, Kind, TextArea};
 use crate::tui::local_view::{LocalView, Panel};
+use crate::tui::pr_form::{Field, PrForm};
 
 /// Draws the Local section into `area`.
 pub(super) fn draw_local(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -603,4 +604,139 @@ pub(super) fn draw_checks(frame: &mut Frame, header: Rect, body: Rect, pane: &mu
         ],
     );
     frame.render_stateful_widget(styled_table(table, block), body, &mut pane.table);
+}
+
+/// Draws the new pull request form: the fields on the left, the commits
+/// and files it will contain on the right.
+pub(super) fn draw_pr_form(frame: &mut Frame, header: Rect, body: Rect, form: &PrForm) {
+    let title = vec![
+        app_badge(),
+        Span::raw(" New pull request  ").bold(),
+        Span::raw(form.head.clone()).fg(MODIFIED).bold(),
+        Span::raw(" → ").dark_gray(),
+        Span::raw(form.base.clone()).fg(SUCCESS).bold(),
+    ];
+    frame.render_widget(Line::from(title), header);
+    let [left, right] =
+        Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(body);
+    let [base, title_area, body_area, reviewers, draft, note] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Length(3),
+        Constraint::Fill(1),
+        Constraint::Length(3),
+        Constraint::Length(3),
+        Constraint::Length(2),
+    ])
+    .areas(left);
+
+    let field = |label: &str, which: Field| {
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .title(format!(" {label} "));
+        if form.focus == which {
+            block
+                .border_style(Style::new().fg(ACCENT))
+                .title_style(Style::new().fg(ACCENT).bold())
+        } else {
+            block.border_style(Style::new().dark_gray())
+        }
+    };
+
+    let block = field("Merge into", Field::Base);
+    let line = Line::from(vec![
+        Span::raw(form.base.clone()).bold(),
+        Span::raw("  Enter to change").dark_gray(),
+    ]);
+    frame.render_widget(Paragraph::new(line).block(block), base);
+
+    let block = field("Title", Field::Title);
+    let inner = block.inner(title_area);
+    frame.render_widget(block, title_area);
+    draw_input(
+        frame,
+        inner,
+        " ",
+        &form.title,
+        "What does it do?",
+        form.focus == Field::Title,
+    );
+
+    let block = field("Description", Field::Body);
+    let inner = block.inner(body_area);
+    frame.render_widget(block, body_area);
+    draw_text_area(frame, inner, &form.body, form.focus == Field::Body);
+
+    let block = field("Reviewers", Field::Reviewers);
+    let inner = block.inner(reviewers);
+    frame.render_widget(block, reviewers);
+    draw_input(
+        frame,
+        inner,
+        " ",
+        &form.reviewers,
+        "Optional: logins or org/team, comma-separated",
+        form.focus == Field::Reviewers,
+    );
+
+    let block = field("Draft", Field::Draft);
+    let line = if form.draft {
+        Line::from(vec![
+            Span::raw("[x] ").fg(ACCENT).bold(),
+            Span::raw("Draft: not ready for review yet"),
+        ])
+    } else {
+        Line::from(vec![
+            Span::raw("[ ] ").dark_gray(),
+            Span::raw("Ready for review"),
+            Span::raw("  Space for draft").dark_gray(),
+        ])
+    };
+    frame.render_widget(Paragraph::new(line).block(block), draft);
+
+    let note_line = pr_form_note(form);
+    frame.render_widget(Paragraph::new(note_line).wrap(Wrap { trim: true }), note);
+
+    draw_pr_preview(frame, right, form);
+}
+
+/// The line under the form: progress, the error, or a note about pushing.
+fn pr_form_note(form: &PrForm) -> Line<'static> {
+    if form.creating {
+        let text = if form.needs_push {
+            format!(" Pushing {} and opening the pull request…", form.head)
+        } else {
+            " Opening the pull request…".to_owned()
+        };
+        Line::from(text).fg(ACCENT)
+    } else if let Some(err) = &form.error {
+        Line::from(format!(" {err}")).fg(DELETED)
+    } else if form.needs_push {
+        Line::from(format!(" {} will be pushed to GitHub first.", form.head)).dark_gray()
+    } else {
+        Line::default()
+    }
+}
+
+/// What the pull request will contain: its commits and changed files.
+fn draw_pr_preview(frame: &mut Frame, area: Rect, form: &PrForm) {
+    let (count, lines) = match &form.comparison {
+        None => (String::new(), vec![Line::from("Comparing…").dark_gray()]),
+        Some(Err(err)) => (String::new(), vec![Line::from(err.clone()).fg(DELETED)]),
+        Some(Ok(c)) if c.commits.is_empty() => (
+            " (0)".to_owned(),
+            vec![
+                Line::from(format!(
+                    "{} has no commits that {} lacks.",
+                    form.head, form.base
+                ))
+                .fg(DELETED),
+            ],
+        ),
+        Some(Ok(c)) => (format!(" ({})", c.commits.len()), c.preview.clone()),
+    };
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().dark_gray())
+        .title(format!(" Commits{count} and files "));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }

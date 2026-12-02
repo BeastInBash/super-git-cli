@@ -31,6 +31,14 @@ impl Default for TextArea {
 }
 
 impl TextArea {
+    /// An editor holding `text`, with the cursor at its end.
+    pub fn with_text(text: &str) -> Self {
+        let lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
+        let row = lines.len() - 1;
+        let col = lines[row].chars().count();
+        Self { lines, row, col }
+    }
+
     /// The lines.
     pub fn lines(&self) -> &[String] {
         &self.lines
@@ -337,6 +345,15 @@ impl Dialog {
         )
     }
 
+    /// Accepts an empty answer (for optional text).
+    #[must_use]
+    pub fn optional(mut self) -> Self {
+        if let Kind::Input { required, .. } | Kind::Text { required, .. } = &mut self.kind {
+            *required = false;
+        }
+        self
+    }
+
     /// Whether the picker can be filtered by typing.
     pub fn filterable(&self) -> bool {
         matches!(&self.kind, Kind::Pick { choices, .. } if choices.len() > FILTER_FROM)
@@ -476,6 +493,15 @@ mod tests {
         for c in text.chars() {
             dialog.handle_key(KeyEvent::from(KeyCode::Char(c)));
         }
+    }
+
+    #[test]
+    fn an_optional_input_should_accept_nothing() {
+        let mut dialog = Dialog::input("t", "", "", Purpose::Init).optional();
+        assert_eq!(
+            press(&mut dialog, KeyCode::Enter),
+            Outcome::Done(Answer::Text(String::new()))
+        );
     }
 
     #[test]

@@ -13,6 +13,7 @@ mod dialog;
 mod input;
 mod local_view;
 mod logs;
+mod pr_form;
 mod run_pane;
 mod search;
 mod ui;
@@ -42,13 +43,14 @@ use crate::gh::search::{self as gh_search, CodeHit, IssueHit, Scope};
 use crate::gh::{Gh, GhCommand, GhError, Runner, pr};
 use crate::local::Git;
 use app::{
-    Action, App, IssueAction, Message, PrAction, Purpose, ReleaseAction, RepoAction, RunAction,
-    Section, StatusKind,
+    Action, App, IssueAction, Message, PrAction, Purpose, ReleaseAction, RepoAction, RepoDraft,
+    RepoStart, RunAction, Section, StatusKind,
 };
 use browser::{Browser, BrowserAction};
 use checks_pane::ChecksPane;
 use dialog::{Answer, Choice, Dialog};
 use local_view::{GitJob, PreviewKey, Recover};
+use pr_form::{Comparison, PrCommit, PrForm};
 use search::{HitAction, Kind, Query, Results};
 
 /// How many PRs or runs the dashboard loads per list.
@@ -176,6 +178,7 @@ where
                     Message::Accounts(result) => self.accounts_arrived(result),
                     Message::Branches(result) => self.branches_arrived(result),
                     Message::Switched(result) => self.switched(result),
+                    Message::PrCreated(result) => self.pr_created(result),
                     message => self.app.apply(message),
                 }
             }
@@ -228,6 +231,9 @@ where
             }
             Action::OpenUrl(url) => self.open_url(&url),
             Action::RefreshChecks => self.load_checks(),
+            Action::OpenPrForm(head) => self.open_pr_form(head),
+            Action::CreatePr => self.create_pr(),
+            Action::NewRepo => self.new_repo(),
             Action::Sync => self.sync(),
             Action::Pr(action, number) => self.pr_action(action, number),
             Action::Issue(action, number) => self.issue_action(action, number),
@@ -839,11 +845,320 @@ where
                 };
                 self.run_git(self.sync_job(Some((summary, body))));
             }
+            Purpose::PrBase(branches) => {
+                if let Some(base) = choice.and_then(|i| branches.get(i))
+                    && let Some(form) = self.app.pr_form.as_mut()
+                {
+                    form.set_base(base.clone());
+                    self.compare_pr();
+                }
+            }
+            Purpose::NewRepoName
+            | Purpose::NewRepoVisibility(_)
+            | Purpose::NewRepoDescription(..)
+            | Purpose::NewRepoStart(_) => self.answer_new_repo(purpose, text, choice),
             Purpose::PublishName
             | Purpose::PublishVisibility(_)
             | Purpose::PublishDescription(..) => self.answer_publish(purpose, text, choice),
             _ => self.answer_github(purpose, text, choice),
         }
+    }
+
+    /// Opens the new pull request form for `head` (the current branch if
+    /// `None`), after checking it can have one.
+    fn open_pr_form(&mut self, head: Option<String>) {
+        let local = &self.app.local;
+        let Some(snapshot) = local.snapshot.as_ref() else {
+            return self.app.set_status(
+                StatusKind::Info,
+                "Pull requests are opened from a local repository: start super-git inside one",
+            );
+        };
+        if !local.has_remote() {
+            return self.app.set_status(
+                StatusKind::Info,
+                "Not on GitHub yet: publish it first (P in the Local tab)",
+            );
+        }
+        let Some(head) = head.or_else(|| snapshot.status.branch.clone()) else {
+            return self.app.set_status(
+                StatusKind::Info,
+                "You're not on a branch (detached HEAD); switch to one first",
+            );
+        };
+        let base = self
+            .app
+            .default_branch
+            .clone()
+            .unwrap_or_else(|| "main".to_owned());
+        if head == base {
+            return self.app.set_status(
+                StatusKind::Info,
+                format!("{head} is the base branch: create a branch for your changes first (Local › Branches › n)"),
+            );
+        }
+        if let Some(pr) = self
+            .app
+            .prs
+            .items
+            .iter()
+            .find(|pr| pr.head_ref_name == head)
+        {
+            let text = format!(
+                "{head} already has pull request #{}: {}",
+                pr.number, pr.title
+            );
+            return self.app.set_status(StatusKind::Info, text);
+        }
+        let needs_push = snapshot
+            .branches
+            .iter()
+            .find(|b| b.name == head)
+            .is_none_or(|b| b.upstream.is_empty() || b.track.contains("ahead"));
+        self.app.pr_form = Some(PrForm::new(head, base, needs_push));
+        self.compare_pr();
+    }
+
+    /// Loads the commits and files the form's pull request would contain.
+    fn compare_pr(&mut self) {
+        let (Some(form), Some(git)) = (self.app.pr_form.as_ref(), self.app.local.git.clone())
+        else {
+            return;
+        };
+        let (head, base) = (form.head.clone(), form.base.clone());
+        self.spawn_load(move || {
+            let branches: Vec<String> = git
+                .run(&[
+                    "for-each-ref",
+                    "--format=%(refname:lstrip=3)",
+                    "refs/remotes/origin",
+                ])
+                .map(|out| {
+                    out.lines()
+                        .filter(|b| !b.is_empty() && *b != "HEAD")
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let result = compare(&git, &head, &base, &branches);
+            Message::PrCompared {
+                base,
+                branches,
+                result,
+            }
+        });
+    }
+
+    /// Pushes the branch if needed, then creates the form's pull request.
+    fn create_pr(&mut self) {
+        let (Some(form), Some(git)) = (self.app.pr_form.as_mut(), self.app.local.git.clone())
+        else {
+            return;
+        };
+        let Ok(new) = form.request() else {
+            return;
+        };
+        form.creating = true;
+        form.error = None;
+        let push = form.needs_push.then(|| form.head.clone());
+        let gh = self.gh.clone();
+        self.spawn_load(move || {
+            let result = (|| {
+                if let Some(head) = push {
+                    git.run(&["push", "--set-upstream", "origin", &head])
+                        .map_err(|err| format!("Couldn't push {head}: {err}"))?;
+                }
+                gh.capture(&pr::create(&new))
+                    .map(|out| out.trim().lines().last().unwrap_or_default().to_owned())
+                    .map_err(|err| err.to_string())
+            })();
+            Message::PrCreated(result)
+        });
+    }
+
+    fn pr_created(&mut self, result: std::result::Result<String, String>) {
+        match result {
+            Ok(url) => {
+                self.app.pr_form = None;
+                self.app.section = Section::PullRequests;
+                self.app
+                    .set_status(StatusKind::Success, format!("Opened {url}"));
+                self.load_pull_requests();
+                self.load_local();
+            }
+            Err(err) => {
+                if let Some(form) = self.app.pr_form.as_mut() {
+                    form.creating = false;
+                    form.error = Some(err);
+                }
+            }
+        }
+    }
+
+    /// Asks for a new repository's name. Inside a local repository that
+    /// isn't on GitHub yet, its folder name is suggested.
+    fn new_repo(&mut self) {
+        let local = &self.app.local;
+        let unpublished = local.snapshot.is_some() && !local.has_remote();
+        let name = match (&local.git, unpublished) {
+            (Some(git), true) => git.name(),
+            _ => String::new(),
+        };
+        self.app.dialog = Some(Dialog::input(
+            "New repository on GitHub",
+            &name,
+            "Its name, or ORG/NAME to create it in an organization",
+            Purpose::NewRepoName,
+        ));
+    }
+
+    /// Acts on the new repository questions.
+    fn answer_new_repo(&mut self, purpose: Purpose, text: String, choice: Option<usize>) {
+        match purpose {
+            Purpose::NewRepoName => {
+                let choices = Visibility::CHOICES
+                    .iter()
+                    .map(|v| Choice::new(v.to_string(), ""))
+                    .collect();
+                self.app.dialog = Some(Dialog::pick(
+                    format!("{text}: who can see it?"),
+                    choices,
+                    0,
+                    Purpose::NewRepoVisibility(text),
+                ));
+            }
+            Purpose::NewRepoVisibility(name) => {
+                let Some(&visibility) = choice.and_then(|i| Visibility::CHOICES.get(i)) else {
+                    return;
+                };
+                self.app.dialog = Some(
+                    Dialog::input(
+                        format!("{name}: description"),
+                        "",
+                        "Optional; Enter to skip",
+                        Purpose::NewRepoDescription(name, visibility),
+                    )
+                    .optional(),
+                );
+            }
+            Purpose::NewRepoDescription(name, visibility) => {
+                let draft = RepoDraft {
+                    name,
+                    visibility,
+                    description: text,
+                    starts: self.repo_starts(),
+                };
+                let choices = draft
+                    .starts
+                    .iter()
+                    .map(|&start| self.start_choice(start, &draft.name))
+                    .collect();
+                self.app.dialog = Some(Dialog::pick(
+                    format!("{}: start with", draft.name),
+                    choices,
+                    0,
+                    Purpose::NewRepoStart(Box::new(draft)),
+                ));
+            }
+            Purpose::NewRepoStart(draft) => {
+                if let Some(&start) = choice.and_then(|i| draft.starts.get(i)) {
+                    self.create_repo(&draft, start);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The ways a new repository can start: from this folder first, when
+    /// it is a repository that isn't on GitHub yet.
+    fn repo_starts(&self) -> Vec<RepoStart> {
+        let local = &self.app.local;
+        let mut starts = Vec::new();
+        if local.snapshot.is_some() && !local.has_remote() {
+            if !local.commit_list().is_empty() {
+                starts.push(RepoStart::PushFolder);
+            }
+            starts.push(RepoStart::ConnectFolder);
+        }
+        starts.extend([RepoStart::Readme, RepoStart::Empty, RepoStart::ReadmeClone]);
+        starts
+    }
+
+    fn start_choice(&self, start: RepoStart, name: &str) -> Choice {
+        let folder = self
+            .app
+            .local
+            .git
+            .as_ref()
+            .map(Git::name)
+            .unwrap_or_default();
+        let short = name.rsplit('/').next().unwrap_or(name);
+        match start {
+            RepoStart::PushFolder => Choice::new(
+                format!("This folder ({folder})"),
+                "push its commits; it becomes origin",
+            ),
+            RepoStart::ConnectFolder => Choice::new(
+                format!("Connect this folder ({folder})"),
+                "add it as origin; push later with P",
+            ),
+            RepoStart::Readme => Choice::new("A README", "a first commit on GitHub"),
+            RepoStart::Empty => Choice::new("Nothing", "an empty repository"),
+            RepoStart::ReadmeClone => {
+                Choice::new("A README, and clone it here", format!("into ./{short}"))
+            }
+        }
+    }
+
+    /// Creates the repository on GitHub, then pushes, connects or clones.
+    fn create_repo(&mut self, draft: &RepoDraft, start: RepoStart) {
+        let name = draft.name.clone();
+        if start == RepoStart::PushFolder {
+            return self.publish(&name, draft.visibility, draft.description.clone());
+        }
+        let new = NewRepository {
+            name: name.clone(),
+            visibility: draft.visibility,
+            description: draft.description.clone(),
+            contents: Contents::Empty {
+                readme: matches!(start, RepoStart::Readme | RepoStart::ReadmeClone),
+                gitignore: None,
+                license: None,
+                clone: start == RepoStart::ReadmeClone,
+            },
+        };
+        let cmd = repo::create(&new);
+        if start != RepoStart::ConnectFolder {
+            let success = match start {
+                RepoStart::ReadmeClone => format!("Created {name} and cloned it"),
+                _ => format!("Created {name} on GitHub"),
+            };
+            return self.background(cmd, success, Some(Section::Repos));
+        }
+        let Some(git) = self.app.local.git.clone() else {
+            return;
+        };
+        self.app.set_status(StatusKind::Info, format!("$ {cmd} …"));
+        let gh = self.gh.clone();
+        self.spawn_load(move || {
+            let result = gh
+                .capture(&cmd)
+                .map_err(|err| err.to_string())
+                .and_then(|out| {
+                    let url = out.trim().lines().last().unwrap_or_default().to_owned();
+                    if !url.starts_with("http") {
+                        return Err(format!("Created {name}, but gh didn't say where: {out}"));
+                    }
+                    git.run(&["remote", "add", "origin", &format!("{url}.git")])
+                        .map(|_| {
+                            format!("Created {url} and connected this folder (origin); P pushes")
+                        })
+                });
+            Message::Finished {
+                result,
+                reload: Some(Section::Local),
+            }
+        });
     }
 
     /// Acts on the publish-to-GitHub questions.
@@ -865,12 +1180,15 @@ where
                 let Some(&visibility) = choice.and_then(|i| Visibility::CHOICES.get(i)) else {
                     return;
                 };
-                self.app.dialog = Some(Dialog::input(
-                    format!("Publish {name}: description"),
-                    "",
-                    "Optional; Enter to skip",
-                    Purpose::PublishDescription(name, visibility),
-                ));
+                self.app.dialog = Some(
+                    Dialog::input(
+                        format!("Publish {name}: description"),
+                        "",
+                        "Optional; Enter to skip",
+                        Purpose::PublishDescription(name, visibility),
+                    )
+                    .optional(),
+                );
             }
             Purpose::PublishDescription(name, visibility) => self.publish(&name, visibility, text),
             _ => {}
@@ -1257,6 +1575,7 @@ where
     /// and loads the preview for the selection.
     fn refresh_local(&mut self) {
         let visible = self.app.section == Section::Local
+            && self.app.pr_form.is_none()
             && self.app.viewer.is_none()
             && self.app.run_pane.is_none()
             && self.app.checks.is_none()
@@ -1732,6 +2051,55 @@ fn preview(git: &Git, key: &PreviewKey) -> std::result::Result<Vec<Line<'static>
         PreviewKey::Stash(name) => git.run(&["stash", "show", "--color=always", "--patch", name.as_str()])?,
     };
     Ok(ansi::to_lines(&out))
+}
+
+/// The commits on `head` that `base` (on GitHub, if known there) lacks,
+/// and a preview of them and the changed files.
+fn compare(
+    git: &Git,
+    head: &str,
+    base: &str,
+    remote_branches: &[String],
+) -> std::result::Result<Comparison, String> {
+    let base_ref = if remote_branches.iter().any(|b| b == base) {
+        format!("origin/{base}")
+    } else {
+        base.to_owned()
+    };
+    let range = format!("{base_ref}..{head}");
+    let log = git.run(&["log", "--reverse", "--format=%s%x1f%b%x1e", &range])?;
+    let commits: Vec<PrCommit> = log
+        .split('\x1e')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let (subject, body) = entry.split_once('\x1f').unwrap_or((entry, ""));
+            PrCommit {
+                subject: subject.to_owned(),
+                body: body.trim().to_owned(),
+            }
+        })
+        .collect();
+    let mut text = git.run(&[
+        "log",
+        "--color=always",
+        "--format=%C(yellow)%h%C(reset) %s %C(dim)· %an, %ar%C(reset)",
+        &range,
+    ])?;
+    let stat = git.run(&[
+        "diff",
+        "--color=always",
+        "--stat=120",
+        &format!("{base_ref}...{head}"),
+    ])?;
+    if !stat.trim().is_empty() {
+        text.push('\n');
+        text.push_str(&stat);
+    }
+    Ok(Comparison {
+        commits,
+        preview: ansi::to_lines(&text),
+    })
 }
 
 /// Adds `paths` to the repository's `.gitignore`.

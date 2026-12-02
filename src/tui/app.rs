@@ -6,8 +6,9 @@ use ratatui::widgets::TableState;
 
 use super::browser::{Browser, BrowserAction};
 use super::checks_pane::ChecksPane;
-use super::dialog::{Answer, Dialog, Outcome};
+use super::dialog::{Answer, Choice, Dialog, Outcome};
 use super::local_view::{GitJob, LocalKey, LocalView, PreviewKey};
+use super::pr_form::{Comparison, FormAction, PrForm};
 use super::run_pane::RunPane;
 use super::search::{HitAction, Results, Search, SearchAction};
 use super::viewer::{Viewer, ViewerAction};
@@ -209,6 +210,14 @@ pub enum Purpose {
     PublishVisibility(String),
     /// Publish to GitHub: the description, for this name and visibility.
     PublishDescription(String, Visibility),
+    /// New repository: the name.
+    NewRepoName,
+    /// New repository: who can see it, for this name.
+    NewRepoVisibility(String),
+    /// New repository: the description, for this name and visibility.
+    NewRepoDescription(String, Visibility),
+    /// New repository: what to start it with.
+    NewRepoStart(Box<RepoDraft>),
     /// Commit everything, pull and push (`s`).
     SyncCommit,
     /// Pull and push (`s`, nothing to commit).
@@ -253,10 +262,40 @@ pub enum Purpose {
     Rerun(u64),
     /// Cancel a run.
     CancelRun(u64),
+    /// New pull request: the base branch, one of these.
+    PrBase(Vec<String>),
     /// Switch to one of these accounts.
     SwitchAccount(Vec<Account>),
     /// Browse one of these branches in the file browser.
     BrowserBranch(Vec<String>),
+}
+
+/// A new repository's answers so far, and the ways it can start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoDraft {
+    /// `NAME` or `ORG/NAME`.
+    pub name: String,
+    /// Who can see it.
+    pub visibility: Visibility,
+    /// The description (may be empty).
+    pub description: String,
+    /// The choices offered, in order.
+    pub starts: Vec<RepoStart>,
+}
+
+/// How a new repository starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoStart {
+    /// Push the local folder's commits to it (it becomes `origin`).
+    PushFolder,
+    /// Add it as the local folder's `origin`, pushing nothing yet.
+    ConnectFolder,
+    /// Empty.
+    Empty,
+    /// With a README.
+    Readme,
+    /// With a README, then cloned into the current folder.
+    ReadmeClone,
 }
 
 /// Something the event loop must do in response to a key press.
@@ -288,6 +327,12 @@ pub enum Action {
     OpenUrl(String),
     /// Reload the checks pane now.
     RefreshChecks,
+    /// Open the new pull request form, from this branch or the current one.
+    OpenPrForm(Option<String>),
+    /// Create the pull request in the form.
+    CreatePr,
+    /// Create a repository on GitHub.
+    NewRepo,
     /// Act on the pull request with this number.
     Pr(PrAction, u64),
     /// Act on the issue with this number.
@@ -417,6 +462,17 @@ pub enum Message {
     Accounts(Result<Vec<Account>, GhError>),
     /// A repository's branches were listed (for the file browser).
     Branches(Result<Vec<String>, GhError>),
+    /// The new pull request's head was compared with its base.
+    PrCompared {
+        /// The base it was compared with.
+        base: String,
+        /// The branches on GitHub.
+        branches: Vec<String>,
+        /// The comparison.
+        result: Result<Comparison, String>,
+    },
+    /// Creating a pull request finished: its address, or the error.
+    PrCreated(Result<String, String>),
     /// An account switch finished.
     Switched(Result<Account, String>),
     /// The checks pane's pull request was loaded.
@@ -612,6 +668,10 @@ pub struct App {
     pub width: u16,
     /// The Local section (the repository on disk).
     pub local: LocalView,
+    /// The repository's default branch on GitHub, once known.
+    pub default_branch: Option<String>,
+    /// The new pull request form, when open.
+    pub pr_form: Option<PrForm>,
     /// The open dialog, which takes every key.
     pub dialog: Option<Dialog>,
     /// The live checks pane, when open.
@@ -764,6 +824,7 @@ impl App {
         let error = match message {
             Message::Repo(Ok(repo)) => {
                 self.repo = Some(repo.full_name);
+                self.default_branch = Some(repo.default_branch);
                 None
             }
             Message::PullRequests { request, result } => {
@@ -822,16 +883,18 @@ impl App {
                 self.search.finish(request, results);
                 None
             }
-            Message::Local(result) => {
-                self.local.finish(result);
-                None
-            }
+            Message::Local(result) => self.local.finish(result),
             Message::LocalPreview { key, result } => {
                 if self.local.preview.key.as_ref() == Some(&key) {
                     self.local.preview.lines = Some(result);
                 }
                 None
             }
+            Message::PrCompared {
+                base,
+                branches,
+                result,
+            } => self.pr_compared(&base, branches, result),
             Message::Checks { number, result } => {
                 if let Some(pane) = self.checks.as_mut().filter(|p| p.number == number) {
                     pane.finish(*result);
@@ -845,7 +908,8 @@ impl App {
             | Message::GitDone { .. }
             | Message::Accounts(_)
             | Message::Branches(_)
-            | Message::Switched(_) => None,
+            | Message::Switched(_)
+            | Message::PrCreated(_) => None,
             Message::Finished { result, .. } => {
                 match result {
                     Ok(text) => self.set_status(StatusKind::Success, text),
@@ -963,6 +1027,9 @@ impl App {
     }
 
     fn pr_key(&self, key: char) -> Action {
+        if key == 'n' {
+            return Action::OpenPrForm(None);
+        }
         let action = match key {
             'c' => PrAction::Checkout,
             'v' => PrAction::View,
@@ -1069,6 +1136,9 @@ impl App {
     }
 
     fn repo_key(&mut self, key: char) -> Action {
+        if key == 'n' {
+            return Action::NewRepo;
+        }
         if key == 'f'
             && let Some(repo) = self.selected_repo()
         {
@@ -1105,6 +1175,19 @@ impl App {
         }
     }
 
+    fn pr_compared(
+        &mut self,
+        base: &str,
+        branches: Vec<String>,
+        result: Result<Comparison, String>,
+    ) -> Option<GhError> {
+        if let Some(form) = self.pr_form.as_mut() {
+            form.branches = branches;
+            form.compared(base, result);
+        }
+        None
+    }
+
     /// Routes a key to the dialog, viewer, run pane or checks pane, when
     /// one is open.
     fn layer_key(&mut self, key: KeyEvent) -> Option<Action> {
@@ -1120,6 +1203,35 @@ impl App {
                     self.dialog = None;
                     Action::Answer(Box::new((purpose, answer)))
                 }
+            });
+        }
+        if let Some(form) = self.pr_form.as_mut() {
+            return Some(match form.handle_key(key) {
+                FormAction::None => Action::None,
+                FormAction::Close => {
+                    self.pr_form = None;
+                    Action::None
+                }
+                FormAction::PickBase => {
+                    let branches = form.branches.clone();
+                    if branches.is_empty() {
+                        form.error = Some("Still listing the branches on GitHub…".to_owned());
+                    } else {
+                        let current = branches.iter().position(|b| *b == form.base).unwrap_or(0);
+                        let choices = branches
+                            .iter()
+                            .map(|b| Choice::new(b.clone(), ""))
+                            .collect();
+                        self.dialog = Some(Dialog::pick(
+                            "Merge into",
+                            choices,
+                            current,
+                            Purpose::PrBase(branches),
+                        ));
+                    }
+                    Action::None
+                }
+                FormAction::Create => Action::CreatePr,
             });
         }
         if let Some(viewer) = self.viewer.as_mut() {
@@ -1177,6 +1289,7 @@ impl App {
             }
             LocalKey::ShowPreview => Action::ShowPreview,
             LocalKey::Copy(text) => Action::Copy(text),
+            LocalKey::OpenPr(branch) => Action::OpenPrForm(Some(branch)),
             LocalKey::Notice(text) => {
                 self.set_status(StatusKind::Info, text);
                 Action::None
@@ -1568,6 +1681,15 @@ mod tests {
         let mut app = App::default();
         assert_eq!(press(&mut app, KeyCode::Char('h')), Action::None);
         assert_eq!(app.section, Section::Local);
+    }
+
+    #[test]
+    fn n_in_repos_should_start_a_new_repository() {
+        let mut app = App {
+            section: Section::Repos,
+            ..App::default()
+        };
+        assert_eq!(press(&mut app, KeyCode::Char('n')), Action::NewRepo);
     }
 
     #[test]

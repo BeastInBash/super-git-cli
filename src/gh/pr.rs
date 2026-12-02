@@ -342,6 +342,8 @@ impl fmt::Display for MergeMethod {
 pub struct NewPullRequest {
     /// The branch to merge into.
     pub base: String,
+    /// The branch with the changes; the current one if `None`.
+    pub head: Option<String>,
     /// The PR title.
     pub title: String,
     /// The PR description (may be empty).
@@ -371,6 +373,7 @@ pub fn list(filter: PrFilter, limit: u32) -> GhCommand {
 pub fn create(pr: &NewPullRequest) -> GhCommand {
     let mut cmd = GhCommand::new(["pr", "create"])
         .flag("--base", &pr.base)
+        .flag_opt("--head", pr.head.as_deref())
         .flag("--title", &pr.title)
         .flag("--body", &pr.body)
         .switch("--draft", pr.draft);
@@ -530,6 +533,7 @@ mod tests {
     fn create_should_pass_every_field_as_a_flag() {
         let pr = NewPullRequest {
             base: "main".into(),
+            head: None,
             title: "Add login".into(),
             body: String::new(),
             draft: true,

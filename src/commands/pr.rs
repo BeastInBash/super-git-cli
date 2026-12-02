@@ -75,6 +75,7 @@ pub fn new<R: Runner>(gh: &Gh<R>, args: NewArgs) -> Result<()> {
 
     let new = NewPullRequest {
         base,
+        head: None,
         title,
         body,
         draft,

@@ -12,6 +12,14 @@ pub struct TextInput {
 }
 
 impl TextInput {
+    /// A field holding `text`, with the cursor at its end.
+    pub fn with_text(text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            cursor: text.chars().count(),
+        }
+    }
+
     /// The current text.
     pub fn text(&self) -> &str {
         &self.text

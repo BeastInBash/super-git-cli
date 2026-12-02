@@ -150,6 +150,8 @@ pub enum LocalKey {
     ShowPreview,
     /// Copy this text to the clipboard.
     Copy(String),
+    /// Open a pull request from this branch.
+    OpenPr(String),
     /// Tell the user something.
     Notice(&'static str),
 }
@@ -218,8 +220,9 @@ impl LocalView {
         self.stash_list().get(self.stashes.selected()?)
     }
 
-    /// Applies a finished load, keeping selections in range.
-    pub fn finish(&mut self, result: Result<Snapshot, String>) {
+    /// Applies a finished load, keeping selections in range. Returns
+    /// nothing; the error, if any, is shown in the Status panel.
+    pub fn finish<E>(&mut self, result: Result<Snapshot, String>) -> Option<E> {
         self.loading = false;
         match result {
             Ok(snapshot) => {
@@ -243,6 +246,7 @@ impl LocalView {
             }
             Err(err) => self.error = Some(err),
         }
+        None
     }
 
     /// What the preview should show now.
@@ -460,7 +464,8 @@ impl LocalView {
             'u' if !branch.upstream.is_empty() => {
                 LocalKey::Notice("This branch already has an upstream")
             }
-            'u' if !self.has_remote() => self.publish(),
+            'u' | 'o' if !self.has_remote() => self.publish(),
+            'o' => LocalKey::OpenPr(name),
             'u' => LocalKey::Run(GitJob::one(
                 vec!["push", "--set-upstream", "origin", &name],
                 format!("Pushed {name} and set its upstream"),
@@ -833,7 +838,7 @@ mod tests {
             }),
             ..LocalView::default()
         };
-        view.finish(Ok(Snapshot {
+        view.finish::<()>(Ok(Snapshot {
             status: Status {
                 branch: Some("main".into()),
                 files,

@@ -47,6 +47,15 @@ impl GhCommand {
         self.arg(flag).arg(value)
     }
 
+    /// Appends `flag value` only when there is a value.
+    #[must_use]
+    pub fn flag_opt(self, flag: &str, value: Option<&str>) -> Self {
+        match value {
+            Some(value) => self.flag(flag, value),
+            None => self,
+        }
+    }
+
     /// Appends `flag` only when `enabled` is true.
     #[must_use]
     pub fn switch(self, flag: &str, enabled: bool) -> Self {

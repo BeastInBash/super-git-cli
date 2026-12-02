@@ -91,6 +91,7 @@ const LOCAL_KEYS: &[(&str, &str)] = &[
         "Merge into current / rebase current onto it",
     ),
     ("Branches: u", "Push and set upstream"),
+    ("Branches: o", "Open a pull request from the branch"),
     ("Commits: Space / n", "Check out / new branch here"),
     (
         "Commits: t / X",
@@ -99,6 +100,17 @@ const LOCAL_KEYS: &[(&str, &str)] = &[
     ("Commits: T / y", "Tag / copy the hash"),
     ("Stash: Space / o / d", "Apply / pop / drop"),
     ("I", "git init (outside a repository)"),
+];
+
+const PR_FORM_KEYS: &[(&str, &str)] = &[
+    ("Tab / Shift-Tab", "Next / previous field"),
+    ("Enter", "Pick the base branch (on Merge into)"),
+    ("Space", "Draft on or off (on Draft)"),
+    (
+        "Ctrl-s / Alt-Enter",
+        "Push the branch if needed, then create",
+    ),
+    ("Esc", "Cancel"),
 ];
 
 const CHECKS_KEYS: &[(&str, &str)] = &[
@@ -118,6 +130,7 @@ const PR_KEYS: &[(&str, &str)] = &[
     ("C", "Comment"),
     ("w", "Watch checks until they finish"),
     ("m", "Merge…"),
+    ("n", "New pull request from your branch"),
 ];
 
 const ISSUE_KEYS: &[(&str, &str)] = &[
@@ -150,6 +163,7 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
 ];
 
 const REPO_KEYS: &[(&str, &str)] = &[
+    ("n", "New repository (README, empty, clone, or this folder)"),
     ("f", "Browse files and folders"),
     ("c", "Clone into the current folder"),
     ("v", "View README"),
@@ -232,7 +246,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_banner(frame, banner);
     }
 
-    let (title, keys, common): Help = if let Some(viewer) = app.viewer.as_mut() {
+    let (title, keys, common): Help = if let Some(form) = app.pr_form.as_ref() {
+        panes::draw_pr_form(frame, header, body, form);
+        let hint = " Tab next field · Enter (Merge into) pick branch · Space (Draft) toggle · Ctrl-s create · Esc cancel";
+        frame.render_widget(Line::from(hint).dark_gray(), hints);
+        (" New pull request keys ", PR_FORM_KEYS, &[])
+    } else if let Some(viewer) = app.viewer.as_mut() {
         draw_viewer(frame, [header, body, hints], viewer);
         (" Viewer keys ", VIEWER_KEYS, &[])
     } else if let Some(pane) = app.run_pane.as_mut() {
@@ -337,7 +356,7 @@ fn draw_sections(frame: &mut Frame, [header, body, hints]: [Rect; 3], app: &mut 
             " h/l section · j/k move · Enter notes & files · v view · d download · n new · x delete · o browser · / search · s sync · ? help"
         }
         Section::Repos => {
-            " h/l section · j/k move · Enter details · f files · c clone · v readme · o browser · Tab list · / search · s sync · ? help"
+            " h/l section · j/k move · Enter details · n new repo · f files · c clone · v readme · o browser · Tab list · / search · ? help"
         }
     };
     frame.render_widget(Line::from(hint).dark_gray(), hints);
@@ -359,6 +378,7 @@ const BANNER_HEIGHT: u16 = 7;
 /// Whether the dashboard's sections (not an overlaying screen) are shown.
 fn shows_sections(app: &App) -> bool {
     app.viewer.is_none()
+        && app.pr_form.is_none()
         && app.run_pane.is_none()
         && app.checks.is_none()
         && app.browser.is_none()
